@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 #  GitHub: Netplas
-#  AmneziaWG + TCP Standby + Operator v5.1.0 (Iran <-> Foreign)
+#  AmneziaWG + TCP Standby + Operator v5.1.0-u22 (Iran <-> Foreign, Ubuntu 22.04+)
 #  - v5.1: optional foreign Telegram operator and outbound Iran reports (18)
 #  - v5: optional OpenVPN TCP standby, scoped failover, pilot (17)
 #  - --self-test: offline checks, --lab-test: isolated Linux network test
@@ -120,8 +120,10 @@ np_hybrid() (
   cat > "$tmp/agent.py" <<'NETPLAS_STANDBY_PY'
 #!/usr/bin/python3
 """Netplas 5.1.0. Opt-in TCP standby for a single IPv4 AWG forwarding group."""
+import base64
 import concurrent.futures
 import contextlib
+import hashlib
 import fcntl
 import getpass
 import http.client
@@ -293,7 +295,7 @@ def identity(role):
             k, t = Path(tmp) / "key", Path(tmp) / "cert"
             cmd("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
                 "-sha256", "-nodes", "-days", "1095", "-subj", "/CN=netplas-" + role,
-                "-addext", "basicConstraints=critical,CA:FALSE", "-addext", "keyUsage=critical,digitalSignature",
+                "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0", "-addext", "keyUsage=critical,digitalSignature,keyCertSign",
                 "-addext", "extendedKeyUsage=" + kind + "Auth", "-keyout", k, "-out", t)
             atomic(key, k.read_text())
             atomic(cert, t.read_text())
@@ -306,20 +308,34 @@ def fingerprint(s):
     need(re.fullmatch("[0-9A-F]{64}", s), "Invalid certificate fingerprint")
     return s
 
+def openvpn_is_26():
+    if not shutil.which("openvpn"):
+        return True
+    p = cmd("openvpn", "--version", check=False)
+    v = re.search(r"OpenVPN (\d+)\.(\d+)", p.stdout)
+    return bool(v and tuple(map(int, v.groups())) >= (2, 6))
+
 def ticket(c):
     # Only public values are transferred. Never send a PSK, private key or bot token.
+    pub = c.get("pub") or pack_pub(ssl.PEM_cert_to_DER_cert((ETC / "local.crt").read_text()))
     if c["role"] == "iran":
-        return "NP5I.%d.%s" % (c["idx"], c["fp"])
-    return "NP5F.%d.%s.%s.%d" % (c["idx"], c["peerfp"], c["fp"], c["port"])
+        return "NP5I2.%d.%s.%s" % (c["idx"], c["fp"], pub)
+    return "NP5F2.%d.%s.%s.%d.%s" % (c["idx"], c["peerfp"], c["fp"], c["port"], pub)
 
 def parse_ticket(s, idx, own=None):
     v = s.strip().split(".")
-    need(len(v) == (5 if own else 3) and v[0] == ("NP5F" if own else "NP5I") and
+    need(len(v) == (6 if own else 4) and v[0] == ("NP5F2" if own else "NP5I2") and
          number(v[1], 0, 255) == idx, "Pairing code or AWG index mismatch")
     if own:
         need(fingerprint(v[2]) == own, "Reply belongs to another request")
-        return fingerprint(v[3]), number(v[4], 1024)
-    return fingerprint(v[2])
+        der = unpack_pub(v[5])
+        fp = fingerprint(v[3])
+        need(hashlib.sha256(der).hexdigest().upper() == fp, "Certificate fingerprint mismatch")
+        return fp, number(v[4], 1024), der
+    der = unpack_pub(v[3])
+    fp = fingerprint(v[2])
+    need(hashlib.sha256(der).hexdigest().upper() == fp, "Certificate fingerprint mismatch")
+    return fp, der
 
 def ovpn(c):
     server = c["role"] == "foreign"
@@ -332,15 +348,17 @@ def ovpn(c):
     else:
         args = f"proto tcp4-client\nremote {ipv4(c['host'])} {p}\nnobind\ntls-client\nconnect-retry 2 10\nconnect-timeout 5\nifconfig {i} {f}"
         remote, other = "server", "foreign"
+    is26 = openvpn_is_26()
+    dco_line = "disable-dco\n" if is26 else ""
+    auth_line = f"peer-fingerprint {fp}" if is26 else f"ca {ETC}/peer.crt"
     return f"""# Netplas TCP standby. Dedicated point-to-point IPv4 link.
 dev {DEV}
 dev-type tun
 topology p2p
-disable-dco
-{args}
+{dco_line}{args}
 cert {ETC}/local.crt
 key {ETC}/local.key
-peer-fingerprint {fp}
+{auth_line}
 remote-cert-tls {remote}
 verify-x509-name netplas-{other} name
 tls-version-min 1.2
@@ -692,7 +710,7 @@ def prerequisites(iran):
         sp.run(["apt-get", "install", "-y", *missing], check=True)
     need(all(shutil.which(k) for k in want), "Still missing required programs")
     v = re.search(r"OpenVPN (\d+)\.(\d+)", cmd("openvpn", "--version").stdout)
-    need(v and tuple(map(int, v.groups())) >= (2, 6), "OpenVPN 2.6+ required for peer-fingerprint. Upgrade the package and retry.")
+    need(v and tuple(map(int, v.groups())) >= (2, 5), "OpenVPN 2.5+ required. Upgrade the package and retry.")
     if iran:
         kernel = tuple(int(x) for x in os.uname().release.split(".")[:2])
         need(kernel >= (5, 10), "Linux 5.10+ required for this setup")
@@ -826,7 +844,8 @@ def prepare(iran):
             allow_test(g, c["probe"])
         preflight(c, g)
     else:
-        c["peerfp"] = parse_ticket(input("Paste the NP5I code from Iran: "), idx)
+        c["peerfp"], _pder = parse_ticket(input("Paste the NP5I2 code from Iran: "), idx)
+        atomic(ETC / "peer.crt", ssl.DER_cert_to_PEM_cert(_pder))
         c["source"] = ipv4(input("Iran public egress IPv4 allowed to connect: ").strip())
         c["port"] = number(input("Dedicated unused FOREIGN TCP port [21194]: ").strip() or "21194", 1024)
         need(c["port"] not in ssh_ports(), "Choose a non-SSH TCP port")
@@ -834,6 +853,7 @@ def prepare(iran):
         print("Reserve TCP", c["port"], "only for this link. Local firewall rules restrict it to", c["source"])
         need(input("Start the listener? [y/N] ").strip().lower() == "y", "Cancelled")
     c["fp"] = identity(role)
+    c["pub"] = pack_pub(ssl.PEM_cert_to_DER_cert((ETC / "local.crt").read_text()))
     if iran:
         atomic(CONFIG, c)
         print("Copy this public request to the FOREIGN host (17 > 2) over a trusted channel:")
@@ -847,7 +867,8 @@ def finish():
     c = read(CONFIG)
     need(c.get("role") == "iran" and not c.get("peerfp"), "Create or check the Iran request first")
     need(identity("iran") == c["fp"], "Local certificate changed")
-    c["peerfp"], c["port"] = parse_ticket(input("Paste NP5F response: "), c["idx"], c["fp"])
+    c["peerfp"], c["port"], _pder = parse_ticket(input("Paste NP5F2 response: "), c["idx"], c["fp"])
+    atomic(ETC / "peer.crt", ssl.DER_cert_to_PEM_cert(_pder))
     prerequisites(True)
     no_conflict(c["idx"], True)
     preflight(c, group(c))
@@ -875,7 +896,7 @@ def remove():
                 clear_route()
         set_firewall(c, False)
         cmd("systemctl", "daemon-reload", timeout=30)
-    for p in (STATE, CREDS, ETC / "agent-5.0.bak", ETC / "tcp.conf", ETC / "local.key", ETC / "local.crt", ETC / "agent.py", CONFIG):
+    for p in (STATE, CREDS, ETC / "agent-5.0.bak", ETC / "tcp.conf", ETC / "local.key", ETC / "local.crt", ETC / "peer.crt", ETC / "agent.py", CONFIG):
         p.unlink(missing_ok=True)
     print("Local hybrid removed. Original AWG settings and vnStat history retained.")
 
@@ -998,19 +1019,21 @@ def self_test():
             ETC = root / c["role"]
             ETC.mkdir()
             c["fp"] = identity(c["role"])
+            c["pub"] = pack_pub(ssl.PEM_cert_to_DER_cert((ETC / "local.crt").read_text()))
             check(identity(c["role"]) == c["fp"] and len(c["fp"]) == 64, c["role"] + " stable real certificate")
             check((ETC / "local.key").stat().st_mode & 0o777 == 0o600, c["role"] + " private key permissions")
             purpose = "sslclient" if c is iran else "sslserver"
             cert = ETC / "local.crt"
             check(cmd("openssl", "verify", "-purpose", purpose, "-CAfile", cert, cert).returncode == 0, purpose + " usage")
-        foreign["peerfp"] = parse_ticket(ticket(iran), 0)
-        iran["peerfp"], prt = parse_ticket(ticket(foreign), 0, iran["fp"])
+        foreign["peerfp"], _ = parse_ticket(ticket(iran), 0)
+        iran["peerfp"], prt, _ = parse_ticket(ticket(foreign), 0, iran["fp"])
         check(iran["peerfp"] == foreign["fp"] and prt == 41194, "mutual fingerprint pairing")
         rejected(lambda: parse_ticket(ticket(foreign), 0, "A"*64), "unrelated response refused")
         rejected(lambda: parse_ticket(ticket(iran), 1), "wrong AWG index refused")
         rejected(lambda: parse_ticket(ticket(iran) + "\nup /tmp/no", 0), "malformed request refused")
         check("tcp4-client" in ovpn(iran) and "tcp4-server" in ovpn(foreign) and "dh none" in ovpn(foreign), "TCP OpenVPN roles")
-        check(all("peer-fingerprint" in ovpn(v) and "remote-cert-tls" in ovpn(v) and "PRIVATE" not in ticket(v) for v in (iran, foreign)), "local keys, peer pinning and roles")
+        pin_kw = "peer-fingerprint" if openvpn_is_26() else "ca "
+        check(all(pin_kw in ovpn(v) and "remote-cert-tls" in ovpn(v) and "PRIVATE" not in ticket(v) for v in (iran, foreign)), "local keys, peer pinning and roles")
         check(any("SNAT" in r and "10.245.0.2" in r for _, _, r in firewall(iran)), "scoped SNAT")
         check(any(foreign["source"] in r and "ACCEPT" in r for _, _, r in firewall(foreign)), "restricted listener")
         check(len(units(True, "/usr/sbin/openvpn")) == 2 and len(units(False, "/usr/sbin/openvpn")) == 1, "systemd roles")
@@ -1078,6 +1101,8 @@ def isolated_lab():
             ETC.mkdir()
             c["fp"] = identity(c["role"])
         i["peerfp"], f["peerfp"] = f["fp"], i["fp"]
+        atomic(root / "iran" / "peer.crt", (root / "foreign" / "local.crt").read_text())
+        atomic(root / "foreign" / "peer.crt", (root / "iran" / "local.crt").read_text())
         preflight(i, g)
         cmd("iptables", "-P", "FORWARD", "DROP")
         for rule in ("-t nat -A PREROUTING -i wan0 -p tcp --dport 25000:25001 -j DNAT --to-destination 10.0.0.1",
@@ -2396,7 +2421,7 @@ case "${1:-}" in
   --help|-h)
     printf '%s\n' 'NETPLAS 5.1.0 | Run without arguments for the main menu.' \
       '--self-test  Offline checks. No root required.' \
-      '--lab-test   Root, TUN, OpenVPN 2.6+, nft, iptables-nft, iproute2, ping and util-linux.' \
+      '--lab-test   Root, TUN, OpenVPN 2.5+, nft, iptables-nft, iproute2, ping and util-linux.' \
       '--bot        Operator menu (18). Shortcuts: request pair finish on off status token access remove upgrade.' \
       '--bot-test   Local operator tests with real loopback TLS and simulated Telegram.' \
       '--hybrid     Standby menu. Shortcuts: request listen pair status pilot auto monitor telegram remove.'
