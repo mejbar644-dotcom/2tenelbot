@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 #  GitHub: Netplas
-#  AmneziaWG + TCP Standby + Operator v5.1.0-u22 (Iran <-> Foreign, Ubuntu 22.04+)
-#  - v5.1: optional foreign Telegram operator and outbound Iran reports (18)
-#  - v5: optional OpenVPN TCP standby, scoped failover, pilot (17)
-#  - --self-test: offline checks, --lab-test: isolated Linux network test
-#  - --hybrid: direct standby menu without legacy AWG maintenance actions
+#  AmneziaWG Anti-Filter Tunnel v4.11.0 (Iran <-> Foreign)
 #  - Auto-detect SSH port on the Iran server (never lock yourself out)
 #  - Token v4.3 (S3/S4/MTU at the end) + backward compat with v4 / v4.2
 #  - S3/S4 only written when the installed amneziawg supports them
@@ -14,17 +10,17 @@
 #  - Daily port rotation (10-port pool, switch 06:00 Iran time, both sides)
 #  - Emergency port switch, show token/pubkey, selective forwarding (Iran)
 #  - Multi-tunnel: awg0, awg1, ... each with its own subnet/services/locks/chain
-#  - NEW v4.7: overview table of ALL tunnels (option 8 / option 4 -> all)
-#  - NEW v4.7: per-tunnel LABEL
-#  - NEW v4.7: edit FWD_PORTS / KEEP_TCP_PORTS live, no reinstall (option 9)
-#  - NEW v4.7: automatic RPS tuning on the foreign server (option 10 / at install)
-#  - NEW v4.7: Quick-Add (option 11): add another Iran server in one step, paste its key right there
-#  - NEW v4.7: colored NETPLAS banner, status bar and a static, categorized menu (fixed option numbers)
-#  - NEW v4.7: persistent traffic stats with vnstat (option 12): main NIC + every tunnel, survives port rotation
+#  - Overview table of ALL tunnels (option 8 / option 4 -> all)
+#  - Per-tunnel LABEL
+#  - Edit FWD_PORTS / KEEP_TCP_PORTS live, no reinstall (option 9)
+#  - Automatic RPS tuning on both servers (option 10 / at install)
+#  - Quick-Add (option 11): add another Iran server in one step, paste its key right there
+#  - Colored NETPLAS banner, status bar and a static, categorized menu (fixed option numbers)
+#  - Persistent traffic stats with vnstat (option 12): main NIC + every tunnel, survives port rotation
+#  - v4.10: AUTO PARALLEL TUNNELS (option 16)
+#  - NEW v4.11: Real Stateful TCP transport (option 17): native C bridge (no FakeTCP, no GitHub download)
 # ============================================================
 
-# v4.10: AUTO PARALLEL TUNNELS - extra tunnels are derived from the main tunnel's PSK (no tokens to copy);
-#        the Iran side adds one automatically when a CPU core saturates (option 16)
 set -uo pipefail
 
 CFG_DIR="/etc/amnezia/amneziawg"
@@ -105,2338 +101,10 @@ NETPLAS_ART
   for i in "${!art[@]}"; do
     printf '  %s%s%s\n' "${grad[i % ${#grad[@]}]}" "${art[i]}" "$RESET"
   done
-  echo "  ${BOLD}AmneziaWG + TCP Standby + Operator${RESET} ${CYAN}v5.1.0${RESET}   ${GRAY}GitHub: Netplas${RESET}"
+  echo "  ${BOLD}AmneziaWG Anti-Filter Tunnel${RESET} ${CYAN}v4.11.0${RESET}   ${GRAY}GitHub: Netplas${RESET}"
 }
 
-# Python is needed only for the optional hybrid module and its tests.
-np_hybrid() (
-  set -e
-  umask 077
-  [[ -x /usr/bin/python3 ]] || die "Install Python 3.8+ first: apt-get install python3"
-  /usr/bin/python3 -I -c 'import sys; sys.exit(sys.version_info < (3,8))' || die "Python 3.8 or later is required."
-  local tmp
-  tmp=$(mktemp -d /tmp/netplas-standby.XXXXXXXX) || exit 1
-  trap 'rm -rf -- "$tmp"' EXIT
-  cat > "$tmp/agent.py" <<'NETPLAS_STANDBY_PY'
-#!/usr/bin/python3
-"""Netplas 5.1.0. Opt-in TCP standby for a single IPv4 AWG forwarding group."""
-import base64
-import concurrent.futures
-import contextlib
-import hashlib
-import fcntl
-import getpass
-import http.client
-import ipaddress
-import json
-import os
-from pathlib import Path
-import queue
-import re
-import shutil
-import socket
-import ssl
-import subprocess as sp
-import sys
-import tempfile
-import threading
-import time
-
-ETC = Path("/etc/netplas-hybrid")
-CFG = Path("/etc/amnezia/amneziawg")
-RUN = Path("/run/netplas-hybrid")
-UNITS = Path("/etc/systemd/system")
-CONFIG = ETC / "settings.json"
-STATE = RUN / "state.json"
-CREDS = ETC / "telegram.json"
-TCP = "netplas-tcp.service"
-WATCH = "netplas-hybrid.service"
-DEV = "nptcp0"
-TABLE = "netplas5_hybrid"
-TICK, FAIL, STABLE, LEASE = 5, 3, 60, 25
-BOOT = Path("/proc/sys/kernel/random/boot_id")
-MONO = time.monotonic
-
-def need(ok, msg):
-    if not ok:
-        raise ValueError(msg)
-
-def cmd(*args, data=None, check=True, timeout=7):
-    p = sp.run([str(x) for x in args], input=data or "", text=True,
-               capture_output=True, timeout=timeout)
-    if check and p.returncode:
-        # Never include user credentials, certificate data or the input buffer.
-        raise RuntimeError(str(args[0]) + ": " + (p.stderr.strip()[:360] or "exit " + str(p.returncode)))
-    return p
-
-def atomic(path, content, perm=0o600):
-    if not isinstance(content, str):
-        content = json.dumps(content, sort_keys=True, ensure_ascii=False) + "\n"
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as f:
-        try:
-            os.fchmod(f.fileno(), perm)
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-            os.replace(f.name, path)
-        finally:
-            Path(f.name).unlink(missing_ok=True)
-
-def read(path):
-    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-
-@contextlib.contextmanager
-def lock(name):
-    with (RUN / name).open("a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        yield
-
-def kv(path):
-    out = {}
-    for line in path.read_text().splitlines():
-        key, sep, value = line.partition("=")
-        if sep:
-            out[key.strip()] = value.strip().strip('"')
-    return out
-
-def iface(name):
-    need(re.fullmatch(r"awg[0-9]{1,3}", name), "Expected awg0, awg1, ...")
-    return name
-
-def number(raw, lo=1, hi=65535):
-    s = str(raw)
-    need(re.fullmatch(r"0|[1-9][0-9]{0,4}", s) and lo <= int(s) <= hi, "Invalid number or range")
-    return int(s)
-
-def ipv4(s):
-    a = ipaddress.IPv4Address(s)
-    need(not (a.is_multicast or a.is_loopback or a.is_unspecified or int(a) == 4294967295), "Invalid IPv4 address")
-    return str(a)
-
-def ports(s):
-    result = []
-    for item in s.split(","):
-        v = item.split(":")
-        need(1 <= len(v) <= 2, "Bad port list")
-        lo, hi = number(v[0]), number(v[-1])
-        need(lo <= hi, "Reversed port range")
-        result.append((lo, hi))
-    merged = []
-    for a, b in sorted(result):
-        if merged and a <= merged[-1][1] + 1:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
-        else:
-            merged.append((a, b))
-    return merged
-
-def contains(intervals, p):
-    return any(a <= p <= b for a, b in intervals)
-
-def subnet(idx):
-    i = number(idx, 0, 255)
-    return "10.245.%d.1" % i, "10.245.%d.2" % i
-
-def meta(name):
-    return kv(CFG / (iface(name) + ".meta"))
-
-def endpoint(name):
-    host, sep, p = kv(CFG / (iface(name) + ".conf")).get("Endpoint", "").rpartition(":")
-    need(sep and number(p), "No AWG endpoint")
-    return ipv4(host)
-
-def peer(name, m):
-    target = "10.0.%d.1" % number(m["IDX"], 0, 255)
-    need(m["PEER_ADDR"] == target and m["ROLE"] == "iran", "Unexpected AWG peer for " + name)
-    return target
-
-def group(c):
-    # The first member is the forwarding policy owner, just like awg-lb.
-    master = iface(c["master"])
-    m = meta(master)
-    need(number(m["IDX"], 0, 255) == c["idx"], "AWG index changed")
-    nic = m["NIC"]
-    need(re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", nic) and nic not in ("lo", DEV), "Invalid public NIC")
-    policy = m.get("FWD_MODE", "all")
-    need(policy in ("all", "selective"), "Unexpected forwarding mode")
-    forward = ports(m["FWD_PORTS"] if policy == "selective" else "1:65535")
-    keep = ports(m["KEEP_TCP_PORTS"] + ",22" + "".join("," + str(number(p)) for p in c.get("ssh", [])))
-    all_ir = {}
-    reserved = set()
-    for path in CFG.glob("awg*.meta"):
-        name = iface(path.stem)
-        x = meta(name)
-        if x.get("ROLE") == "iran":
-            all_ir[name] = x
-            pool = x.get("PORTS") or x["PORT"]
-            reserved.update(number(p) for p in pool.split(","))
-    lb = CFG / "lb.conf"
-    names = kv(lb)["LB_IFACES"].split() if lb.exists() else [master]
-    need(1 <= len(names) <= 8 and names[0] == master and len(names) == len(set(names)),
-         "Use the first AWG load-balancer member as the master")
-    need(set(names) == set(all_ir), "Multiple Iran groups or an unbalanced interface. Use one AWG group (option 14).")
-    routes = {}
-    for name in names:
-        x = all_ir[name]
-        need(x["NIC"] == nic and endpoint(name) == c["host"], "AWG members must share NIC and foreign IPv4")
-        routes[name] = peer(name, x)
-    need(len(set(routes.values())) == len(routes), "Duplicate AWG subnet")
-    return dict(nic=nic, forward=forward, keep=keep, reserved=sorted(reserved), routes=routes)
-
-def allow_test(g, port):
-    need(contains(g["forward"], port) and not contains(g["keep"], port) and port not in g["reserved"],
-         "Use a forwarded service port outside KEEP, SSH and AWG pools")
-
-def identity(role):
-    key, cert = ETC / "local.key", ETC / "local.crt"
-    need(key.exists() == cert.exists(), "Incomplete identity. Remove the hybrid setup and pair again.")
-    if not key.exists():
-        kind = "server" if role == "foreign" else "client"
-        with tempfile.TemporaryDirectory(dir=ETC) as tmp:
-            k, t = Path(tmp) / "key", Path(tmp) / "cert"
-            cmd("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-                "-sha256", "-nodes", "-days", "1095", "-subj", "/CN=netplas-" + role,
-                "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0", "-addext", "keyUsage=critical,digitalSignature,keyCertSign",
-                "-addext", "extendedKeyUsage=" + kind + "Auth", "-keyout", k, "-out", t)
-            atomic(key, k.read_text())
-            atomic(cert, t.read_text())
-    out = cmd("openssl", "x509", "-in", cert, "-noout", "-subject", "-nameopt", "RFC2253",
-              "-fingerprint", "-sha256", "-checkend", "86400").stdout
-    need("CN=netplas-" + role in out, "Wrong local certificate role")
-    return fingerprint(re.search(r"(?i)fingerprint=([0-9a-f:]+)", out).group(1).replace(":", ""))
-
-def fingerprint(s):
-    need(re.fullmatch("[0-9A-F]{64}", s), "Invalid certificate fingerprint")
-    return s
-
-def openvpn_is_26():
-    if not shutil.which("openvpn"):
-        return True
-    p = cmd("openvpn", "--version", check=False)
-    v = re.search(r"OpenVPN (\d+)\.(\d+)", p.stdout)
-    return bool(v and tuple(map(int, v.groups())) >= (2, 6))
-
-def ticket(c):
-    # Only public values are transferred. Never send a PSK, private key or bot token.
-    pub = c.get("pub") or pack_pub(ssl.PEM_cert_to_DER_cert((ETC / "local.crt").read_text()))
-    if c["role"] == "iran":
-        return "NP5I2.%d.%s.%s" % (c["idx"], c["fp"], pub)
-    return "NP5F2.%d.%s.%s.%d.%s" % (c["idx"], c["peerfp"], c["fp"], c["port"], pub)
-
-def parse_ticket(s, idx, own=None):
-    v = s.strip().split(".")
-    need(len(v) == (6 if own else 4) and v[0] == ("NP5F2" if own else "NP5I2") and
-         number(v[1], 0, 255) == idx, "Pairing code or AWG index mismatch")
-    if own:
-        need(fingerprint(v[2]) == own, "Reply belongs to another request")
-        der = unpack_pub(v[5])
-        fp = fingerprint(v[3])
-        need(hashlib.sha256(der).hexdigest().upper() == fp, "Certificate fingerprint mismatch")
-        return fp, number(v[4], 1024), der
-    der = unpack_pub(v[3])
-    fp = fingerprint(v[2])
-    need(hashlib.sha256(der).hexdigest().upper() == fp, "Certificate fingerprint mismatch")
-    return fp, der
-
-def ovpn(c):
-    server = c["role"] == "foreign"
-    f, i = subnet(c["idx"])
-    p = number(c["port"], 1024)
-    fp = ":".join(re.findall("..", fingerprint(c["peerfp"])))
-    if server:
-        args = f"proto tcp4-server\nport {p}\ntls-server\ndh none\nifconfig {f} {i}"
-        remote, other = "client", "iran"
-    else:
-        args = f"proto tcp4-client\nremote {ipv4(c['host'])} {p}\nnobind\ntls-client\nconnect-retry 2 10\nconnect-timeout 5\nifconfig {i} {f}"
-        remote, other = "server", "foreign"
-    is26 = openvpn_is_26()
-    dco_line = "disable-dco\n" if is26 else ""
-    auth_line = f"peer-fingerprint {fp}" if is26 else f"ca {ETC}/peer.crt"
-    return f"""# Netplas TCP standby. Dedicated point-to-point IPv4 link.
-dev {DEV}
-dev-type tun
-topology p2p
-{dco_line}{args}
-cert {ETC}/local.crt
-key {ETC}/local.key
-{auth_line}
-remote-cert-tls {remote}
-verify-x509-name netplas-{other} name
-tls-version-min 1.2
-data-ciphers AES-256-GCM:AES-128-GCM
-allow-compression no
-tun-mtu 1380
-socket-flags TCP_NODELAY
-ping 5
-ping-restart 20
-persist-tun
-persist-key
-verb 3
-"""
-
-def firewall(c):
-    f, i = subnet(c["idx"])
-    port = str(number(c["port"], 1024))
-    tag = ["-m", "comment", "--comment", "netplas5-tcp"]
-    rows = []
-    def add(chain, rule, target, table="filter"):
-        rows.append((table, chain, rule.split() + tag + ["-j"] + target.split()))
-    if c["role"] == "foreign":
-        # Inserted in reverse order. No blanket ACCEPT for customer services.
-        src = ipv4(c["source"])
-        add("INPUT", f"-i {DEV} ! -s {i}", "DROP")
-        add("INPUT", f"-i {DEV} ! -d {f}", "DROP")
-        add("INPUT", f"-i {DEV} -p tcp --dport {port}", "DROP")
-        add("INPUT", f"-i {DEV} -s {i} -d {f} -p icmp --icmp-type echo-request", "ACCEPT")
-        add("INPUT", f"-p tcp --dport {port} -s {src}", "ACCEPT")
-        add("INPUT", f"-p tcp --dport {port} -m conntrack --ctdir ORIGINAL", "DROP")
-        add("FORWARD", f"-i {DEV}", "DROP")
-    else:
-        n = c["nic"]
-        need(re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", n), "Invalid NIC")
-        add("FORWARD", f"-i {n} -o {DEV} -d {f} -m conntrack --ctstate DNAT --ctdir ORIGINAL", "ACCEPT")
-        add("FORWARD", f"-i {DEV} -o {n} -s {f} -m conntrack --ctstate ESTABLISHED,RELATED --ctdir REPLY", "ACCEPT")
-        add("FORWARD", f"-i {DEV}", "DROP")
-        add("FORWARD", f"-o {DEV} -p tcp --tcp-flags SYN,RST SYN", "TCPMSS --clamp-mss-to-pmtu", "mangle")
-        add("POSTROUTING", f"-o {DEV} -d {f} -m conntrack --ctstate DNAT", "SNAT --to-source " + i, "nat")
-        add("INPUT", f"-i {DEV} -s {f} -d {i} -m conntrack --ctstate ESTABLISHED,RELATED", "ACCEPT")
-        add("INPUT", f"-i {DEV}", "DROP")
-    return rows
-
-def set_firewall(c, enable):
-    rows = firewall(c)
-    errors = []
-    with lock("fw.lock"):
-        for table, chain, rule in reversed(rows):
-            base = ["iptables", "-w", "3", "-t", table]
-            exists = cmd(*base, "-C", chain, *rule, check=False)
-            if exists.returncode not in (0, 1):
-                raise RuntimeError("Cannot check iptables rule: " + exists.stderr[:160])
-            if enable and exists.returncode:
-                cmd(*base, "-I", chain, "1", *rule)
-            elif not enable and not exists.returncode:
-                r = cmd(*base, "-D", chain, *rule, check=False)
-                if r.returncode:
-                    errors.append(chain)
-    need(not errors, "Check residual netplas5-tcp rules in " + ", ".join(errors))
-
-def nft_list(items):
-    return "{ " + ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in items) + " }"
-
-def nft_rules(c, g, action, pilot=0, lease=LEASE):
-    # Independent IPv4 NAT hook ahead of AWG's iptables DNAT (-100).
-    # Every active decision is leased. Expired elements restore normal AWG handling.
-    need(action in ("TCP", "BLOCK"), "Bad routing decision")
-    need(g["nic"] == c["nic"] and re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", g["nic"]), "Public NIC changed")
-    dest = subnet(c["idx"])[0]
-    if pilot:
-        allow_test(g, number(pilot))
-    selected = [(pilot, pilot)] if pilot else g["forward"]
-    tbl = "ip " + TABLE
-    rule = f"add rule {tbl} steer "
-    lines = [f"add table {tbl}", f"delete table {tbl}", f"add table {tbl}",
-             f"add set {tbl} nics {{ type ifname; flags timeout; }}",
-             f'add element {tbl} nics {{ "{g["nic"]}" timeout {number(lease, 1, LEASE)}s }}',
-             f"add chain {tbl} pre {{ type nat hook prerouting priority -101; policy accept; }}",
-             f"add chain {tbl} steer",
-             f"add rule {tbl} pre iifname @nics fib daddr type local jump steer",
-             rule + "tcp dport " + nft_list(g["keep"]) + " return"]
-    if g["reserved"]:
-        lines.append(rule + "udp dport " + nft_list([(p, p) for p in g["reserved"]]) + " return")
-    verdict = "dnat to " + dest if action == "TCP" else "drop"
-    for proto in ("tcp", "udp"):
-        lines.append(rule + proto + " dport " + nft_list(selected) + " counter " + verdict)
-    return "\n".join(lines) + "\n"
-
-def clear_route():
-    cmd("nft", "-f", "-", data=f"add table ip {TABLE}\ndelete table ip {TABLE}\n")
-
-def preflight(c, g):
-    for action in ("TCP", "BLOCK"):
-        cmd("nft", "--check", "-f", "-", data=nft_rules(c, g, action))
-
-class Policy:
-    """One vote per round. Require uninterrupted recovery on at least one member."""
-    def __init__(self, losses=FAIL, stable=STABLE):
-        self.losses,self.stable=losses,stable
-        self.path, self.loss, self.since, self.last = "UDP", 0, {}, None
-
-    def advance(self, now, good, backup):
-        if self.last is not None and (now < self.last or now - self.last > TICK * 1.8):
-            self.since, self.loss = {}, 0
-        self.last = now
-        self.since = {x: self.since.get(x, now) for x in good}
-        self.loss = 0 if good else self.loss + 1
-        recovered = any(now - t >= self.stable for t in self.since.values())
-        if self.path == "TCP":
-            if recovered or (good and not backup):
-                self.path = "UDP"
-            elif not backup:
-                self.path = "BLOCK"
-        elif self.path == "BLOCK":
-            if good or backup:
-                self.path = "UDP" if good else "TCP"
-        elif self.loss >= self.losses:
-            self.path = "TCP" if backup else "BLOCK"
-        return self.path
-
-def probe(name, target, port):
-    # SO_BINDTODEVICE prevents a false positive via the default route or another tunnel.
-    start = MONO()
-    try:
-        if port:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.settimeout(1.7)
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode() + b"\0")
-                s.connect((target, port))
-        else:
-            if cmd("ping", "-n", "-c", "1", "-W", "1", "-I", name, target, timeout=2, check=False).returncode:
-                return None
-        return round((MONO() - start) * 1000, 1)
-    except (OSError, sp.TimeoutExpired):
-        return None
-
-def measure(c, g):
-    peers = dict(g["routes"])
-    peers[DEV] = subnet(c["idx"])[0]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(peers)) as pool:
-        jobs = {k: pool.submit(probe, k, v, c["probe"]) for k, v in peers.items()}
-        return {k: f.result() for k, f in jobs.items()}
-
-def healthy(result):
-    return [k for k, v in result.items() if k != DEV and v is not None], result[DEV] is not None
-
-def event(msg):
-    print(msg, flush=True)
-
-def current_mode(c, now, boot):
-    mode = c["mode"]
-    need(mode in ("monitor", "pilot", "auto"), "Bad mode")
-    if mode == "pilot" and (c["boot"] != boot or now >= c["until"]):
-        return "monitor"
-    return mode
-
-def decision(c, policy, result, now, boot):
-    good, backup = healthy(result)
-    mode = current_mode(c, now, boot)
-    if mode == "pilot":
-        return "PILOT" if backup else "CANCELLED"
-    if mode == "monitor":
-        return "MONITOR"
-    normal = policy.advance(now, good, backup)
-    if backup and c.get("manual_boot")==boot and now<c.get("manual_end",0):
-        return "MAINT"
-    return normal
-
-def apply(c, g, path, old, now, previous=None):
-    if path in ("TCP", "BLOCK", "PILOT", "MAINT"):
-        test = c["test"] if path == "PILOT" else 0
-        ttl = max(1, min(LEASE, int(c["until"] - now))) if test else LEASE
-        if path=="MAINT":
-            ttl=max(1,min(LEASE,int(c["manual_end"]-now)))
-        rule = nft_rules(c, g, "TCP" if test or path=="MAINT" else path, test, ttl)
-        # Renew the lease only when the policy is unchanged. This preserves counters
-        # and avoids repeatedly unregistering hooks. Recreate after firewall reload.
-        if previous == rule:
-            element = next(line for line in rule.splitlines() if line.startswith("add element "))
-            renewal = f"flush set ip {TABLE} nics\n{element}\n"
-            if cmd("nft", "-f", "-", data=renewal, check=False).returncode == 0:
-                return rule
-        cmd("nft", "-f", "-", data=rule)
-        return rule
-    elif old in ("TCP", "BLOCK", "PILOT", "MAINT", "ERROR", "UNKNOWN"):
-        clear_route()
-    return None
-
-def register_traffic():
-    if not shutil.which("vnstat") or not Path("/sys/class/net", DEV).exists():
-        return False
-    if cmd("vnstat", "--oneline", "b", "-i", DEV, check=False).returncode == 0:
-        return True
-    if cmd("vnstat", "--add", "-i", DEV, check=False).returncode == 0:
-        cmd("systemctl", "try-restart", "--no-block", "vnstat", check=False)
-        return True
-    return False
-
-def watch():
-    boot = BOOT.read_text().strip()
-    old, policy, prior, error, lastvn = "UNKNOWN", Policy(), None, None, -100
-    previous, tcp_misses, alerted = None, 0, False
-    while True:
-        started = MONO()
-        try:
-            c = read(CONFIG)
-            need(c["role"] == "iran", "Monitor belongs on Iran")
-            g = group(c)
-            need(c["nic"] == g["nic"], "Public interface changed")
-            if c["probe"]:
-                allow_test(g, c["probe"])
-            result = measure(c, g)
-            with lock("route.lock"):
-                # Never commit an old decision after an operator changes mode or edits ports.
-                if read(CONFIG) != c or g != group(c):
-                    continue
-                now = MONO()
-                if c != prior:
-                    new_policy=Policy(*PROFILES.get(c.get("profile"),(FAIL,STABLE)))
-                    if prior and c.get("mode")==prior.get("mode")=="auto":
-                        new_policy.path=policy.path
-                    policy = new_policy
-                path = decision(c, policy, result, now, boot)
-                if "manual_end" in c and path!="MAINT":
-                    c.pop("manual_end",None)
-                    c.pop("manual_boot",None)
-                    atomic(CONFIG,c)
-                if c["mode"] == "pilot" and path != "PILOT":
-                    c["mode"] = "monitor"
-                    atomic(CONFIG, c)
-                previous = apply(c, g, path, old, now, previous)
-                tcp_misses = 0 if result[DEV] is not None else tcp_misses + 1
-                if not alerted and tcp_misses >= FAIL and path in ("UDP", "MONITOR"):
-                    event("هشدار | سه بررسی ناموفق پیاپی برای مسیر زاپاس TCP")
-                    alerted = True
-                elif alerted and not tcp_misses:
-                    event("مسیر زاپاس TCP دوباره پاسخ می‌دهد")
-                    alerted = False
-                if path != old:
-                    labels = {"MAINT":"استفاده موقت از زاپاس TCP","UDP":"مسیر اصلی UDP", "TCP":"انتقال اتصال‌های جدید به زاپاس TCP",
-                              "BLOCK":"قطعی هر دو مسیر، اتصال‌های جدید متوقف شدند",
-                              "PILOT":"تست زاپاس روی پورت " + str(c.get("test", "")),
-                              "CANCELLED":"توقف تست به علت قطع زاپاس", "MONITOR":"فقط پایش، بدون تغییر مسیر"}
-                    event(old + " → " + path + " | " + labels[path])
-                old, prior, error = path, c, None
-                atomic(STATE, {"at": time.time(), "operator": 51, "mode": c["mode"], "path": path, "ms": result,
-                               "failures": policy.loss, "recovery_s": round(max([0] + [now - t for t in policy.since.values()]))})
-            if started - lastvn >= 60:
-                lastvn = started
-                try:
-                    register_traffic()
-                except Exception:
-                    print("vnStat registration failed", flush=True)
-        except Exception as exc:
-            detail = str(exc)[:280]
-            if old != "ERROR" or error != detail:
-                event("ERROR | " + detail + " | temporary steering expires in at most 25 seconds")
-            old, prior, error, previous = "ERROR", None, detail, None
-            atomic(STATE, {"at": time.time(), "path": "ERROR", "error": detail})
-        finally:
-            time.sleep(max(0.1, started + TICK - MONO()))
-
-def mode(request, port=0, confirmed=False):
-    c = read(CONFIG)
-    need(c.get("role") == "iran" and c.get("peerfp"), "Finish Iran pairing first")
-    need(request in ("monitor", "pilot", "auto"), "Bad mode")
-    if request != "monitor":
-        need(cmd("systemctl", "is-active", "--quiet", WATCH, check=False).returncode == 0, "Monitor inactive")
-        g = group(c)
-        need(Path("/proc/sys/net/ipv4/ip_forward").read_text().strip() == "1", "IPv4 forwarding is disabled")
-        preflight(c, g)
-        if c["probe"]:
-            allow_test(g, c["probe"])
-        if request == "pilot":
-            need(c["mode"] == "monitor", "Return to monitor mode before a pilot")
-            allow_test(g, number(port))
-        result = measure(c, g)
-        print("Probe ms (None = failed):", result)
-        good, backup = healthy(result)
-        need(backup, "Standby probe failed. Check OpenVPN, source IP, firewall and test service.")
-        if request == "pilot":
-            need(good, "Pilot requires a working primary")
-            need(probe(DEV, subnet(c["idx"])[0], port) is not None, "Test TCP port does not answer via backup")
-            print("Pilot affects new TCP and UDP flows on this one port for up to 120 seconds.")
-        else:
-            print("Forwarded ranges:", g["forward"], "TCP keep:", g["keep"], "UDP reserved:", g["reserved"])
-            need(confirmed or input("Enable automatic failover for these forwarded ports? Type AUTO: ").strip() == "AUTO", "Cancelled")
-    with lock("route.lock"):
-        need(read(CONFIG) == c, "Configuration changed. Retry.")
-        c["mode"] = request
-        c.pop("manual_boot",None)
-        c.pop("manual_end",None)
-        if request == "pilot":
-            c.update(test=port, until=MONO() + 120, boot=BOOT.read_text().strip())
-        atomic(CONFIG, c)
-        if request == "monitor":
-            clear_route()
-    print("Selected:", request, "| changes apply to new flows. Check status after 5 seconds.")
-
-def status():
-    c = read(CONFIG)
-    if not c:
-        print("Hybrid is not configured.")
-        return
-    print("Role:", c["role"], "| AWG:", c["master"], "| TCP interface:", DEV, "| mode:", c.get("mode", "listener"))
-    print("Public pairing code:", ticket(c))
-    print("Local certificate:", cmd("openssl", "x509", "-in", ETC / "local.crt", "-noout", "-enddate").stdout.strip())
-    if not c.get("peerfp"):
-        print("Waiting for the foreign reply (step 3).")
-        return
-    print("TCP port:", c["port"], "| Tunnel IPs (foreign, Iran):", *subnet(c["idx"]))
-    print("TCP service:", cmd("systemctl", "is-active", TCP, check=False).stdout.strip())
-    if c["role"] == "iran":
-        print("Probe:", c.get("probe") or "ICMP", "| Telegram: foreign operator (18)")
-        print("Monitor:", cmd("systemctl", "is-active", WATCH, check=False).stdout.strip())
-        s = read(STATE)
-        if s:
-            age = int(time.time() - s.pop("at"))
-            print("Last sample:", age, "s ago", "(STALE)" if age > 12 else "", json.dumps(s, ensure_ascii=False))
-        if c["mode"] == "pilot":
-            print("Pilot port:", c["test"], "| seconds left:", max(0, int(c["until"] - MONO())))
-        print("Temporary NAT:", cmd("nft", "list", "table", "ip", TABLE, check=False).stdout.strip() or "none")
-    else:
-        print("Allowed Iran source:", c["source"])
-    for name in [c["master"], DEV]:
-        p = Path("/sys/class/net", name, "statistics")
-        if p.exists():
-            print(name, "interface RX / TX bytes:", (p / "rx_bytes").read_text().strip(), "/", (p / "tx_bytes").read_text().strip())
-    print("See menu 12 for per-interface daily / monthly totals.")
-
-def telegram():
-    print("Use main option 18 for the FOREIGN operator. The Iran host does not need Telegram.")
-    if CREDS.exists() and input("Delete legacy direct Telegram credentials on this host? [y/N] ").strip().lower()=="y":
-        CREDS.unlink(missing_ok=True)
-
-def prerequisites(iran):
-    need(Path("/run/systemd/system").is_dir(), "systemd is required on this host")
-    need(Path("/dev/net/tun").is_char_device(), "TUN missing. Enable /dev/net/tun on the VPS.")
-    want = {"openvpn":"openvpn", "ip":"iproute2", "ss":"iproute2", "iptables":"iptables",
-            "openssl":"openssl", "vnstat":"vnstat"}
-    if iran:
-        want.update({"nft":"nftables", "ping":"iputils-ping"})
-    missing = sorted({pkg for binary, pkg in want.items() if not shutil.which(binary)})
-    if missing:
-        print("Missing packages:", " ".join(missing))
-        need(shutil.which("apt-get") and input("Install from configured apt repositories? [Y/n] ").lower() in ("", "y"),
-             "Install dependencies and retry")
-        sp.run(["apt-get", "update"], check=True)
-        sp.run(["apt-get", "install", "-y", *missing], check=True)
-    need(all(shutil.which(k) for k in want), "Still missing required programs")
-    v = re.search(r"OpenVPN (\d+)\.(\d+)", cmd("openvpn", "--version").stdout)
-    need(v and tuple(map(int, v.groups())) >= (2, 5), "OpenVPN 2.5+ required. Upgrade the package and retry.")
-    if iran:
-        kernel = tuple(int(x) for x in os.uname().release.split(".")[:2])
-        need(kernel >= (5, 10), "Linux 5.10+ required for this setup")
-        need(cmd("iptables", "--version").stdout.find("nf_tables") != -1,
-             "This hybrid setup requires iptables-nft. No backend changes were made.")
-    cmd("iptables", "-w", "3", "-t", "nat", "-S")
-    cmd("ip", "-4", "route", "show")
-    cmd("systemctl", "enable", "--now", "vnstat", check=False, timeout=30)
-
-def no_conflict(idx, iran):
-    need(not Path("/sys/class/net", DEV).exists(), DEV + " is already present")
-    net = ipaddress.ip_network(subnet(idx)[0] + "/30", strict=False)
-    for row in json.loads(cmd("ip", "-j", "-4", "route", "show", "table", "all").stdout):
-        dst = row.get("dst", "default")
-        if dst not in ("default", "0.0.0.0/0"):
-            need(not net.overlaps(ipaddress.ip_network(dst, strict=False)), "Overlapping route for " + str(net))
-    if iran:
-        tables = cmd("nft", "list", "tables").stdout.splitlines()
-        need("table ip " + TABLE not in tables, "Reserved nft table exists. Check old hybrid setup.")
-    for name in (WATCH, TCP):
-        need(not (UNITS / name).exists(), "Existing unit " + name + " found. Check status and remove prior setup.")
-
-def ssh_ports():
-    result = {22}
-    session = os.getenv("SSH_CONNECTION", "").split()
-    if len(session) == 4:
-        result.add(number(session[3]))
-    for line in cmd("ss", "-H", "-ltnp").stdout.splitlines():
-        if "sshd" in line and len(line.split()) >= 4:
-            result.add(number(line.split()[3].rsplit(":", 1)[-1]))
-    return sorted(result)
-
-def tcp_available(p):
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("0.0.0.0", p))
-
-def units(iran, binary):
-    helper = f"/usr/bin/python3 -I -u {ETC}/agent.py"
-    common = """Restart=always
-RestartSec=3
-TimeoutStopSec=30
-UMask=0077
-NoNewPrivileges=yes
-ProtectHome=yes
-PrivateTmp=yes
-ProtectSystem=full
-"""
-    vpn = f"""[Unit]
-Description=Netplas TCP standby
-After=network-online.target netfilter-persistent.service ufw.service
-Wants=network-online.target
-StartLimitIntervalSec=90
-StartLimitBurst=8
-
-[Service]
-Type=simple
-ExecStartPre={helper} firewall-on
-ExecStart={binary} --config {ETC}/tcp.conf
-ExecStopPost={helper} firewall-off
-{common}
-[Install]
-WantedBy=multi-user.target
-"""
-    mon = f"""[Unit]
-Description=Netplas AWG and TCP path monitor
-After=network-online.target {TCP} awg-lb.service
-Wants=network-online.target {TCP}
-
-[Service]
-Type=simple
-ExecStart={helper} watch
-ExecStopPost={helper} clear
-ReadWritePaths={ETC}
-{common}
-[Install]
-WantedBy=multi-user.target
-"""
-    return {TCP: vpn, WATCH: mon} if iran else {TCP: vpn}
-
-def install(c):
-    iran = c["role"] == "iran"
-    binary = shutil.which("openvpn")
-    need(binary and re.fullmatch(r"/[a-zA-Z0-9._/-]+", binary), "Missing OpenVPN binary")
-    files = units(iran, binary)
-    atomic(ETC / "agent.py", Path(__file__).read_text(encoding="utf-8"), 0o700)
-    atomic(ETC / "tcp.conf", ovpn(c))
-    atomic(CONFIG, c)
-    try:
-        for unit, data in files.items():
-            atomic(UNITS / unit, data, 0o644)
-        cmd("systemctl", "daemon-reload", timeout=30)
-        for unit in files:
-            cmd("systemctl", "enable", "--now", unit, timeout=60)
-        time.sleep(2)
-        for unit in files:
-            need(cmd("systemctl", "is-active", "--quiet", unit, check=False).returncode == 0,
-                 "Service did not start: " + unit + ". Inspect journalctl -u " + unit)
-        if not iran:
-            need("openvpn" in cmd("ss", "-H", "-ltnp", "sport", "=", ":" + str(c["port"])).stdout,
-                 "OpenVPN is not listening. See journalctl -u netplas-tcp")
-        print("Services started. Check the path probes after pairing.")
-    except BaseException:
-        for name in reversed(list(files)):
-            if (UNITS / name).exists():
-                cmd("systemctl", "disable", "--now", name, timeout=60, check=False)
-        print("Setup interrupted. Use option 17 > 9 to clean up before re-pairing.", file=sys.stderr)
-        raise
-
-def prepare(iran):
-    need(not CONFIG.exists(), "One standby per server. Use status to see pairing code or remove the previous setup.")
-    role = "iran" if iran else "foreign"
-    choices = sorted(x.stem for x in CFG.glob("awg*.meta") if meta(x.stem).get("ROLE") == role)
-    need(choices, "Set up AWG on this host first")
-    default = choices[0]
-    if iran and (CFG / "lb.conf").exists():
-        default = kv(CFG / "lb.conf")["LB_IFACES"].split()[0]
-    print("Available:", " ".join(choices))
-    name = iface(input("Main AWG interface [" + default + "]: ").strip() or default)
-    need(name in choices, "Wrong interface or role")
-    idx = number(meta(name)["IDX"], 0, 255)
-    c = dict(role=role, idx=idx, master=name)
-    prerequisites(iran)
-    no_conflict(idx, iran)
-    if iran:
-        c.update(host=endpoint(name), mode="monitor", ssh=ssh_ports())
-        g = group(c)
-        c["nic"] = g["nic"]
-        probe_port = input("Stable TCP service port for health checks [Enter = ICMP ping]: ").strip()
-        c["probe"] = number(probe_port) if probe_port else 0
-        if c["probe"]:
-            allow_test(g, c["probe"])
-        preflight(c, g)
-    else:
-        c["peerfp"], _pder = parse_ticket(input("Paste the NP5I2 code from Iran: "), idx)
-        atomic(ETC / "peer.crt", ssl.DER_cert_to_PEM_cert(_pder))
-        c["source"] = ipv4(input("Iran public egress IPv4 allowed to connect: ").strip())
-        c["port"] = number(input("Dedicated unused FOREIGN TCP port [21194]: ").strip() or "21194", 1024)
-        need(c["port"] not in ssh_ports(), "Choose a non-SSH TCP port")
-        tcp_available(c["port"])
-        print("Reserve TCP", c["port"], "only for this link. Local firewall rules restrict it to", c["source"])
-        need(input("Start the listener? [y/N] ").strip().lower() == "y", "Cancelled")
-    c["fp"] = identity(role)
-    c["pub"] = pack_pub(ssl.PEM_cert_to_DER_cert((ETC / "local.crt").read_text()))
-    if iran:
-        atomic(CONFIG, c)
-        print("Copy this public request to the FOREIGN host (17 > 2) over a trusted channel:")
-    else:
-        install(c)
-        print("Allow TCP", c["port"], "from", c["source"], "in the provider firewall.")
-        print("Copy this public response back to IRAN (17 > 3) over a trusted channel:")
-    print(ticket(c))
-
-def finish():
-    c = read(CONFIG)
-    need(c.get("role") == "iran" and not c.get("peerfp"), "Create or check the Iran request first")
-    need(identity("iran") == c["fp"], "Local certificate changed")
-    c["peerfp"], c["port"], _pder = parse_ticket(input("Paste NP5F2 response: "), c["idx"], c["fp"])
-    atomic(ETC / "peer.crt", ssl.DER_cert_to_PEM_cert(_pder))
-    prerequisites(True)
-    no_conflict(c["idx"], True)
-    preflight(c, group(c))
-    install(c)
-    print("MONITOR only. Wait for healthy probes, then use 17 > 5 for one test port.")
-
-def remove():
-    c = read(CONFIG)
-    if not c:
-        print("No managed hybrid setup.")
-        return
-    need(input("Delete the local hybrid services, pairing keys and settings? Type REMOVE: ").strip() == "REMOVE",
-         "Cancelled")
-    if c.get("peerfp"):
-        iran = c["role"] == "iran"
-        for name in ([WATCH, TCP] if iran else [TCP]):
-            path = UNITS / name
-            if path.exists():
-                need(str(ETC / "agent.py") in path.read_text(), "Unrecognized unit " + name)
-                cmd("systemctl", "disable", "--now", name, timeout=60)
-                need(cmd("systemctl", "is-active", "--quiet", name, check=False).returncode != 0, "Service still active")
-                path.unlink()
-        if iran:
-            with lock("route.lock"):
-                clear_route()
-        set_firewall(c, False)
-        cmd("systemctl", "daemon-reload", timeout=30)
-    for p in (STATE, CREDS, ETC / "agent-5.0.bak", ETC / "tcp.conf", ETC / "local.key", ETC / "local.crt", ETC / "peer.crt", ETC / "agent.py", CONFIG):
-        p.unlink(missing_ok=True)
-    print("Local hybrid removed. Original AWG settings and vnStat history retained.")
-
-def menu(action):
-    if action == "menu":
-        print("""
-  NETPLAS 5  |  TCP standby
-  1  IRAN     Generate public pairing request
-  2  FOREIGN  Set up TCP listener and print response
-  3  IRAN     Pair and start monitoring
-  4  Status, pairing code and traffic
-  5  IRAN     Pilot one forwarded port on TCP for 120 s
-  6  IRAN     Enable automatic failover
-  7  IRAN     Return to monitor only (normal AWG)
-  8  Telegram moved to 18 / remove legacy direct credentials
-  9  Remove local hybrid only
-  0  Exit""")
-        action = input("Select [0-9]: ").strip()
-    if action in ("0", ""):
-        return
-    with lock("menu.lock"):
-        if action in ("1", "request"):
-            prepare(True)
-        elif action in ("2", "listen"):
-            prepare(False)
-        elif action in ("3", "pair"):
-            finish()
-        elif action in ("4", "status"):
-            status()
-        elif action in ("5", "pilot"):
-            mode("pilot", number(input("Forwarded test port number: ").strip()))
-        elif action in ("6", "auto"):
-            mode("auto")
-        elif action in ("7", "monitor"):
-            mode("monitor")
-        elif action in ("8", "telegram"):
-            telegram()
-        elif action in ("9", "remove"):
-            remove()
-        else:
-            raise ValueError("Invalid hybrid action")
-
-def self_test():
-    """Offline checks use real OpenSSL identities and simulated route decisions."""
-    global CFG, ETC
-    total = 0
-    def check(value, title):
-        nonlocal total
-        need(value, "FAILED: " + title)
-        total += 1
-        print("PASS", title)
-
-    def rejected(fn, title):
-        try:
-            fn()
-        except (ValueError, KeyError):
-            check(True, title)
-        else:
-            check(False, title)
-
-    p = Policy()
-    check([p.advance(t, [], True) for t in (0, 5, 10)] == ["UDP", "UDP", "TCP"], "3 consecutive losses")
-    check(all(p.advance(t, ["awg0"], True) == "TCP" for t in range(15, 75, 5)), "no early return")
-    check(p.advance(75, ["awg0"], True) == "UDP", "60 s uninterrupted recovery")
-    p = Policy()
-    check(all(p.advance(t, ["awg1"] if t == 10 else [], True) == "UDP" for t in range(0, 25, 5)), "one healthy member resets group loss")
-    check(p.advance(25, [], False) == "BLOCK", "both paths down")
-    check(p.advance(30, [], True) == "TCP", "standby recovered first")
-    check(p.advance(35, ["awg1"], False) == "UDP", "dead standby, emergency return")
-    for t in (40, 45, 50):
-        p.advance(t, [], True)
-    check(all(p.advance(t, ["awg" + str(t % 2)], True) == "TCP" for t in range(55, 125, 5)), "flapping members do not fake stable recovery")
-    check(p.advance(145, ["awg1"], True) == "TCP", "missed rounds reset stability")
-    check(p.advance(150, [], False) == "BLOCK", "loss of backup while primary down")
-    check(p.advance(155, ["awg0"], False) == "UDP", "primary recovered first")
-    q = Policy()
-    for t in (0, 5, 60):
-        q.advance(t, [], True)
-    check(q.path == "UDP", "stale failure samples ignored")
-    c = dict(mode="pilot", test=25000, boot="A", until=120)
-    check(decision(c, p, {DEV: 1}, 10, "A") == "PILOT", "single port trial")
-    check(decision(c, p, {DEV: None}, 15, "A") == "CANCELLED", "dead standby cancels trial")
-    check(current_mode(c, 120, "A") == current_mode(c, 10, "B") == "monitor", "trial expires and cannot survive reboot")
-    check(decision({"mode":"monitor"}, p, {DEV:1}, 300, "A") == "MONITOR", "monitor never steers")
-    check(healthy({"awg0":0.0, DEV:None}) == (["awg0"], False), "zero latency counts as success")
-    check(ports("20:22,23,22,80") == [(20, 23), (80, 80)], "range merging")
-    for item in ["0", "66:23", "65536", "22;drop", "-22", "1,,2"]:
-        rejected(lambda: ports(item), "reject malformed port " + item)
-    with tempfile.TemporaryDirectory() as work:
-        root = Path(work)
-        CFG = root / "cfg"
-        CFG.mkdir()
-        def fixture(n, addr, pool):
-            (CFG / ("awg%d.meta" % n)).write_text(f"ROLE=iran\nIDX={n}\nNIC=eth0\nPORTS={pool}\nPEER_ADDR=10.0.{n}.1\nKEEP_TCP_PORTS=22,80,443\nFWD_MODE=selective\nFWD_PORTS=20000:27000,8443\n")
-            (CFG / ("awg%d.conf" % n)).write_text(f"[Peer]\nEndpoint = {addr}:33787\n")
-        host = "198.51.100.2"
-        fixture(0, host, "21234,23111")
-        iran = dict(master="awg0", nic="eth0", idx=0, role="iran", host=host, ssh=[22222], port=41194)
-        check(group(iran)["routes"] == {"awg0":"10.0.0.1"}, "single AWG")
-        fixture(100, host, "25100,25101")
-        rejected(lambda: group(iran), "ambiguous group refused")
-        (CFG / "lb.conf").write_text('LB_IFACES="awg0 awg100"\n')
-        g = group(iran)
-        check(g["routes"].get("awg100") == "10.0.100.1" and len(g["reserved"]) == 4, "parallel AWG and all rotation pools")
-        fixture(100, "192.0.2.3", "25100")
-        rejected(lambda: group(iran), "unrelated foreign endpoint refused")
-        rejected(lambda: allow_test(g, 22222), "SSH excluded")
-        rejected(lambda: allow_test(g, 25101), "rotation pool excluded")
-        rejected(lambda: allow_test(g, 19999), "outside selective forwarding")
-        test = nft_rules(iran, g, "TCP", 25000)
-        check(test.count("dport { 25000 }") == 2 and "20000-27000" not in test, "pilot isolated to one TCP/UDP port")
-        auto = nft_rules(iran, g, "TCP")
-        check("tcp dport { 22, 80, 443, 22222 } return" in auto and "25101 } return" in auto, "KEEP and UDP reservations")
-        check("20000-27000" in auto and auto.count("dnat to 10.245.0.1") == 2, "selective forwarding preserves ports")
-        check("priority -101" in auto and "timeout 25s" in auto and "flush ruleset" not in auto, "leased, scoped NAT")
-        check(nft_rules(iran, g, "BLOCK").count("counter drop") == 2, "outage guard for new flows")
-        rejected(lambda: nft_rules(iran, dict(g, nic='x";'), "TCP"), "malformed NIC refused")
-        foreign = dict(role="foreign", idx=0, port=41194, source="192.0.2.44")
-        for c in (iran, foreign):
-            ETC = root / c["role"]
-            ETC.mkdir()
-            c["fp"] = identity(c["role"])
-            c["pub"] = pack_pub(ssl.PEM_cert_to_DER_cert((ETC / "local.crt").read_text()))
-            check(identity(c["role"]) == c["fp"] and len(c["fp"]) == 64, c["role"] + " stable real certificate")
-            check((ETC / "local.key").stat().st_mode & 0o777 == 0o600, c["role"] + " private key permissions")
-            purpose = "sslclient" if c is iran else "sslserver"
-            cert = ETC / "local.crt"
-            check(cmd("openssl", "verify", "-purpose", purpose, "-CAfile", cert, cert).returncode == 0, purpose + " usage")
-        foreign["peerfp"], _ = parse_ticket(ticket(iran), 0)
-        iran["peerfp"], prt, _ = parse_ticket(ticket(foreign), 0, iran["fp"])
-        check(iran["peerfp"] == foreign["fp"] and prt == 41194, "mutual fingerprint pairing")
-        rejected(lambda: parse_ticket(ticket(foreign), 0, "A"*64), "unrelated response refused")
-        rejected(lambda: parse_ticket(ticket(iran), 1), "wrong AWG index refused")
-        rejected(lambda: parse_ticket(ticket(iran) + "\nup /tmp/no", 0), "malformed request refused")
-        check("tcp4-client" in ovpn(iran) and "tcp4-server" in ovpn(foreign) and "dh none" in ovpn(foreign), "TCP OpenVPN roles")
-        pin_kw = "peer-fingerprint" if openvpn_is_26() else "ca "
-        check(all(pin_kw in ovpn(v) and "remote-cert-tls" in ovpn(v) and "PRIVATE" not in ticket(v) for v in (iran, foreign)), "local keys, peer pinning and roles")
-        check(any("SNAT" in r and "10.245.0.2" in r for _, _, r in firewall(iran)), "scoped SNAT")
-        check(any(foreign["source"] in r and "ACCEPT" in r for _, _, r in firewall(foreign)), "restricted listener")
-        check(len(units(True, "/usr/sbin/openvpn")) == 2 and len(units(False, "/usr/sbin/openvpn")) == 1, "systemd roles")
-        check("ExecStopPost=" in units(True, "/usr/sbin/openvpn")[WATCH], "cleanup on stop")
-    print(f"PASS {total}/{total} offline checks. Network, provider, Telegram and 3x-ui are not tested here.")
-
-def lab_test():
-    require = ("unshare", "nsenter", "openvpn", "openssl", "ip", "iptables", "nft", "ping")
-    missing = [v for v in require if not shutil.which(v)]
-    need(not missing, "Lab dependencies missing: " + " ".join(missing))
-    need(Path("/dev/net/tun").is_char_device(), "Lab requires /dev/net/tun")
-    # Start a separate network namespace before creating ANY interfaces or rules.
-    sp.run(["unshare", "--net", "--", sys.executable, "-I", "-u", __file__, "_isolated_lab"], check=True)
-
-def isolated_lab():
-    global ETC, RUN
-    ns = "/proc/self/ns/net"
-    need(not os.path.samefile(ns, f"/proc/{os.getppid()}/ns/net"), "Lab namespace is not isolated")
-    need(not os.path.samefile(ns, "/proc/1/ns/net"), "Lab must not run in the host network")
-    need([v["ifname"] for v in json.loads(cmd("ip", "-j", "link").stdout)] == ["lo"], "Lab must start empty")
-    def stop(p):
-        if p.poll() is None:
-            p.terminate()
-            try:
-                p.wait(timeout=3)
-            except sp.TimeoutExpired:
-                p.kill()
-                p.wait()
-    with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
-        root = Path(work)
-        RUN = root
-        def start(*args, log=None):
-            p = sp.Popen(args, stdin=sp.DEVNULL, stdout=log or sp.DEVNULL, stderr=sp.STDOUT)
-            stack.callback(stop, p)
-            return p
-        def new_namespace():
-            p = start("unshare", "--net", "--", "sleep", "180")
-            for _ in range(50):
-                if p.poll() is not None:
-                    break
-                if not os.path.samefile(ns, f"/proc/{p.pid}/ns/net"):
-                    prefix = ["nsenter", "-t", str(p.pid), "-n", "--"]
-                    cmd(*prefix, "ip", "link", "set", "lo", "up")
-                    return p.pid, prefix
-                time.sleep(0.03)
-            raise RuntimeError("Cannot create child network namespace")
-        def link(local, remote, net, ns_info):
-            pid, pre = ns_info
-            cmd("ip", "link", "add", local, "type", "veth", "peer", "name", remote)
-            cmd("ip", "link", "set", remote, "netns", pid)
-            for args, dev, last in (([], local, "2"), (pre, remote, "1")):
-                cmd(*args, "ip", "addr", "add", net + last + "/30", "dev", dev)
-                cmd(*args, "ip", "link", "set", dev, "up")
-        cmd("ip", "link", "set", "lo", "up")
-        fr, user = new_namespace(), new_namespace()
-        link("wan0", "client0", "192.0.2.", user)
-        link("transit0", "uplink0", "198.51.100.", fr)
-        link("awg0", "primary0", "10.0.0.", fr)
-        Path("/proc/sys/net/ipv4/ip_forward").write_text("1\n")
-        i = dict(role="iran", host="198.51.100.1", port=41194, idx=0, nic="wan0")
-        f = dict(role="foreign", source="198.51.100.2", port=41194, idx=0)
-        g = dict(nic="wan0", forward=ports("25000:25001"), keep=ports("22,80,443"), reserved=[21999])
-        for c in (i, f):
-            ETC = root / c["role"]
-            ETC.mkdir()
-            c["fp"] = identity(c["role"])
-        i["peerfp"], f["peerfp"] = f["fp"], i["fp"]
-        atomic(root / "iran" / "peer.crt", (root / "foreign" / "local.crt").read_text())
-        atomic(root / "foreign" / "peer.crt", (root / "iran" / "local.crt").read_text())
-        preflight(i, g)
-        cmd("iptables", "-P", "FORWARD", "DROP")
-        for rule in ("-t nat -A PREROUTING -i wan0 -p tcp --dport 25000:25001 -j DNAT --to-destination 10.0.0.1",
-                     "-t nat -A PREROUTING -i wan0 -p udp --dport 25000:25001 -j DNAT --to-destination 10.0.0.1",
-                     "-t nat -A POSTROUTING -o awg0 -j SNAT --to-source 10.0.0.2",
-                     "-A FORWARD -i awg0 -j ACCEPT", "-A FORWARD -o awg0 -j ACCEPT"):
-            cmd("iptables", *rule.split())
-        set_firewall(i, True)
-        set_firewall(i, True)
-        for t, chain, rule in reversed(firewall(f)):
-            cmd(*fr[1], "iptables", "-t", t, "-I", chain, "1", *rule)
-        for c, args in ((f, fr[1]), (i, [])):
-            ETC = root / c["role"]
-            atomic(ETC / "test.conf", ovpn(c))
-            log = stack.enter_context((ETC / "vpn.log").open("w"))
-            start(*args, "openvpn", "--config", str(ETC / "test.conf"), log=log)
-            time.sleep(0.5)
-        for _ in range(25):
-            if probe(DEV, "10.245.0.1", 0) is not None:
-                break
-            time.sleep(0.5)
-        else:
-            for role in ("iran", "foreign"):
-                print((root / role / "vpn.log").read_text()[-1400:])
-            raise RuntimeError("Lab OpenVPN link failed")
-        print("PASS isolated OpenVPN handshake + tunnel ping")
-        service = """import socket,selectors
-sel=selectors.DefaultSelector()
-for ip in ('10.0.0.1','10.245.0.1'):
- for port in (25000,25001):
-  for udp in (False,True):
-   s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
-   s.bind((ip,port))
-   if not udp: s.listen()
-   sel.register(s,selectors.EVENT_READ,(ip.encode(),udp))
-while True:
- for key,mask in sel.select():
-  s=key.fileobj
-  payload,udp=key.data
-  if udp:
-   _,a=s.recvfrom(1024)
-   s.sendto(payload,a)
-  else:
-   k,_=s.accept()
-   with k: k.sendall(payload)
-"""
-        start(*fr[1], sys.executable, "-I", "-c", service)
-        time.sleep(0.4)
-        client = """import socket,sys
-s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM if sys.argv[1]=='udp' else socket.SOCK_STREAM)
-s.settimeout(1.5)
-try:
- s.connect(('192.0.2.2',int(sys.argv[2])))
- if sys.argv[1]=='udp': s.send(b'probe')
- print(s.recv(128).decode())
-except socket.timeout: print('BLOCK')
-"""
-        def expect(port, wanted):
-            for proto in ("tcp", "udp"):
-                got = cmd(*user[1], sys.executable, "-I", "-c", client, proto, port).stdout.strip()
-                need(got == wanted, f"Lab {proto}/{port}: wanted {wanted}, got {got}")
-            print(f"PASS TCP + UDP on {port} -> {wanted}")
-        expect(25000, "10.0.0.1")
-        cmd("nft", "-f", "-", data=nft_rules(i, g, "TCP", 25000))
-        expect(25000, "10.245.0.1")
-        expect(25001, "10.0.0.1")
-        last = apply(i, g, "TCP", "PILOT", MONO())
-        apply(i, g, "TCP", "TCP", MONO(), last)
-        expect(25001, "10.245.0.1")
-        cmd("nft", "-f", "-", data=nft_rules(i, g, "BLOCK"))
-        expect(25000, "BLOCK")
-        cmd("nft", "-f", "-", data=nft_rules(i, g, "TCP", lease=3))
-        expect(25000, "10.245.0.1")
-        time.sleep(3.2)
-        expect(25000, "10.0.0.1")
-        clear_route()
-        set_firewall(i, False)
-        need("netplas5-tcp" not in cmd("iptables", "-S").stdout, "Lab firewall cleanup failed")
-        print("PASS isolated network lab. Primary is a veth stand-in for AWG. No 3x-ui or external servers used.")
-
-# ---- Option 18: separate, optional operator bot and outbound Iran reports ----
-import base64
-import collections
-import datetime
-import secrets
-import hashlib
-
-ADMIN = Path("/etc/netplas-operator")
-PARAMS = ADMIN / "config.json"
-PROGRAM = Path("/usr/local/lib/netplas-operator/service.py")
-BOT = "netplas-bot.service"
-LINK = "netplas-link.service"
-LEDGER = Path("/var/lib/netplas-bot")
-LINKRUN = Path("/run/netplas-link")
-OLD5 = "040aa0b5c67784880267c6aaeb8be7b0e1b128b03b38e2441ce9e132ef078ee6"
-SNI = "operator.netplas.invalid"
-ACTIONS = {"maint":"انتقال موقت به TCP برای ۵ دقیقه", "monitor":"بازگشت به مسیر اصلی و فقط پایش", "auto":"سوییچ خودکار",
-           "pilot":"تست تک‌پورت برای ۱۲۰ ثانیه", "fast":"حساسیت بالا، ۲ خطا و ۳۰ ثانیه پایداری",
-           "standard":"پیش‌فرض، ۳ خطا و ۶۰ ثانیه پایداری", "slow":"حساسیت کم، ۵ خطا و ۱۲۰ ثانیه پایداری",
-           "restart":"راه‌اندازی مجدد تونل اصلی ایران"}
-PROFILES = {"fast":(2,30), "standard":(3,60), "slow":(5,120)}
-LABELS = {"MAINT":"🛠 زاپاس موقت برای نگهداری","UDP":"🟢 مسیر اصلی UDP","TCP":"🟠 اتصال‌های جدید روی TCP","MONITOR":"👁 فقط پایش",
-          "BLOCK":"🔴 هر دو مسیر قطع، توقف اتصال‌های جدید", "PILOT":"🧪 تست تک‌پورت",
-          "CANCELLED":"تست لغو شد","ERROR":"❗خطای پایشگر", "STALE":"⚠️ گزارش پایشگر قدیمی یا متوقف",
-          "AWG":"تونل AWG بدون زاپاس", "UNKNOWN":"وضعیت نامشخص"}
-MENU = [[("📡 وضعیت زنده","home"),("📊 مصرف","usage")],
-        [("🖥 هر دو سرور","system"),("🌐 تونل‌ها","tunnels")],
-        [("⚙️ مدیریت تونل","manage"),("🔔 اعلان‌ها","alerts")],
-        [("📋 رخدادها","history"),("راهنما","help")]]
-BACK = [[("‹ منوی اصلی","home")]]
-PERSIAN_TZ = datetime.timezone(datetime.timedelta(hours=3, minutes=30))
-
-def stamp():
-    return datetime.datetime.now(PERSIAN_TZ).strftime("%m/%d %H:%M:%S")
-
-def clean_id(n):
-    need(re.fullmatch(r"[1-9][0-9]{3,15}",str(n)), "Expected a positive numeric Telegram user ID")
-    return int(n)
-
-def clean_token(t):
-    need(re.fullmatch(r"[0-9]{5,16}:[A-Za-z0-9_-]{20,128}",t), "Invalid BotFather token format")
-    return t
-
-def issue(folder, side):
-    # A separate identity for the operator channel, never an AWG or OpenVPN key.
-    name = SNI if side=="foreign" else "reporter.netplas.invalid"
-    usage = "serverAuth" if side=="foreign" else "clientAuth"
-    key, cert = folder/"local.key",folder/"local.crt"
-    with tempfile.TemporaryDirectory(dir=folder) as temp:
-        k, t = Path(temp)/"k",Path(temp)/"c"
-        cmd("openssl","req","-newkey","ec","-pkeyopt","ec_paramgen_curve:prime256v1",
-            "-x509","-sha256","-days","730","-nodes","-subj","/CN="+name,
-            "-addext","subjectAltName=DNS:"+name,"-addext","basicConstraints=critical,CA:FALSE",
-            "-addext","keyUsage=critical,digitalSignature","-addext","extendedKeyUsage="+usage,
-            "-out",t,"-keyout",k)
-        atomic(key,k.read_text())
-        atomic(cert,t.read_text())
-    return ssl.PEM_cert_to_DER_cert(cert.read_text())
-
-def pack_pub(der):
-    return base64.urlsafe_b64encode(der).decode("ascii").rstrip("=")
-
-def unpack_pub(s):
-    need(re.fullmatch(r"[A-Za-z0-9_-]{250,1800}",s), "Malformed public certificate")
-    der=base64.b64decode(s+"="*(-len(s)%4),altchars=b"-_",validate=True)
-    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(der))
-    return der
-
-def pairing(c):
-    public=c["public"]
-    if c["side"]=="iran":
-        return f"NPIR1.{c['idx']}.{public}"
-    return f"NPFR1.{c['idx']}.{c['request']}.{c['port']}.{public}"
-
-def request_info(ticket):
-    parts=ticket.strip().split(".")
-    need(len(parts)==3 and parts[0]=="NPIR1","Expected Iran NPIR1 request")
-    return number(parts[1],0,255),unpack_pub(parts[2])
-
-def response_info(ticket,c):
-    v=ticket.strip().split(".")
-    need(len(v)==5 and v[0]=="NPFR1" and number(v[1],0,255)==c["idx"],"Wrong response or AWG index")
-    need(v[2]==hashlib.sha256(unpack_pub(c["public"])).hexdigest(),"Reply belongs to another request")
-    return number(v[3],1024),unpack_pub(v[4])
-
-def secure_context(folder, server):
-    peer=(folder/"peer.crt").read_text()
-    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if server else ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version=ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain(str(folder/"local.crt"),str(folder/"local.key"))
-    ctx.load_verify_locations(cadata=peer)
-    ctx.verify_mode=ssl.CERT_REQUIRED
-    return ctx,ssl.PEM_cert_to_DER_cert(peer)
-
-def exchange(sock, msg):
-    blob=json.dumps(msg,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()
-    need(len(blob)<=16384,"Report too large")
-    sock.sendall(blob+b"\n")
-
-def receive(sock):
-    with sock.makefile("rb") as f:
-        line=f.readline(16386)
-    need(line.endswith(b"\n") and len(line)<=16385,"Invalid frame")
-    obj=json.loads(line)
-    need(isinstance(obj,dict),"Invalid JSON record")
-    return obj
-
-def push(addr, secure, msg):
-    ctx, expected=secure
-    with socket.create_connection(addr,timeout=3.0) as raw:
-        with ctx.wrap_socket(raw,server_hostname=SNI) as wire:
-            need(wire.getpeercert(binary_form=True)==expected,"Server certificate changed")
-            exchange(wire,msg)
-            answer=receive(wire)
-            need(answer.get("nonce")==msg["nonce"],"Mismatched reply")
-            return answer
-
-def handle_report(raw, addr, allowed, secure, callback):
-    need(addr[0]==allowed, "Unexpected source address")
-    ctx, expected=secure
-    raw.settimeout(3.0)
-    with ctx.wrap_socket(raw,server_side=True) as wire:
-        need(wire.getpeercert(binary_form=True)==expected,"Unexpected client certificate")
-        report=receive(wire)
-        need(re.fullmatch("[0-9a-f]{32}",report.get("nonce","")),"Missing nonce")
-        reply={"nonce": report["nonce"],"job": callback(report)}
-        exchange(wire,reply)
-
-def read_cpu():
-    v=[int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
-    return sum(v),v[3]+v[4]
-
-def read_ram():
-    vals={k:int(v.split()[0]) for k,v in (line.split(":",1) for line in Path("/proc/meminfo").read_text().splitlines()) if k in ("MemTotal","MemAvailable")}
-    return round(100*(1-vals["MemAvailable"]/vals["MemTotal"]))
-
-def vn_total(name):
-    if not shutil.which("vnstat"):
-        return None
-    try:
-        cols=cmd("vnstat","--oneline","b","-i",name,timeout=2,check=False).stdout.strip().split(";")
-        if len(cols)>=11 and cols[1]==name:
-            return [int(cols[j]) for j in (3,4,10)]
-    except (ValueError,OSError,sp.SubprocessError):
-        pass
-    return None
-
-class Stats:
-    def __init__(self):
-        self.last_cpu=None
-        self.bytes={}
-        self.last_vn=-120
-        self.totals={}
-    def sample(self,names):
-        now=MONO()
-        d={"cpu":None,"ram":None,"disk":None,"net":{}}
-        try:
-            a,b=read_cpu()
-            if self.last_cpu and a>self.last_cpu[0]:
-                d["cpu"]=max(0,min(100,round(100*(1-(b-self.last_cpu[1])/(a-self.last_cpu[0])))))
-            self.last_cpu=(a,b)
-            d["ram"]=read_ram()
-            disk=shutil.disk_usage("/")
-            d["disk"]=round(100*disk.used/disk.total)
-        except (OSError,ValueError,KeyError,IndexError,ZeroDivisionError):
-            pass
-        if now-self.last_vn>=90:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-                self.totals=dict(zip(names,pool.map(vn_total,names)))
-            self.last_vn=now
-        for n in names:
-            if not re.fullmatch(r"(?:awg[0-9]{1,3}|nptcp0)",n):
-                continue
-            root=Path("/sys/class/net")/n
-            entry={"up":False,"daily":self.totals.get(n)}
-            try:
-                rx,tx=(int((root/"statistics"/(v+"_bytes")).read_text()) for v in ("rx","tx"))
-                flags=int((root/"flags").read_text().strip(),16)
-                entry.update(up=bool(flags & 1), rx=rx,tx=tx)
-                old=self.bytes.get(n)
-                if old and now>old[0]:
-                    entry["mbps"]=round((max(0,rx-old[1])+max(0,tx-old[2]))*8/(now-old[0])/1000000,2)
-                self.bytes[n]=(now,rx,tx)
-            except (OSError,ValueError):
-                self.bytes.pop(n,None)
-            d["net"][n]=entry
-        return d
-
-def selected(c):
-    m=meta(iface(c["master"]))
-    need(m["ROLE"]=="iran" and number(m["IDX"],0,255)==c["idx"] and endpoint(c["master"])==c["host"],"AWG changed")
-    return m
-
-def route_info(c):
-    base=selected(c)
-    hybrid=read(CONFIG)
-    watchable=bool(hybrid.get("role")=="iran" and hybrid.get("master")==c["master"] and
-                   hybrid.get("peerfp") and hybrid.get("host")==c["host"] and hybrid.get("idx")==c["idx"])
-    details={"master":c["master"],"controls":bool(c["write"]),"pilot":c["pilot"],"hybrid":watchable,
-             "port":number(kv(CFG/(c["master"]+".conf"))["ListenPort"]),"mtu":int(base.get("MTU") or 0),
-             "forward": base.get("FWD_PORTS") if base.get("FWD_MODE")=="selective" else "all",
-             "keep":base.get("KEEP_TCP_PORTS",""),"actions":[]}
-    if watchable:
-        s=read(STATE)
-        fresh=-1 <= time.time()-s.get("at",0) <= 16
-        details.update(path=s.get("path","UNKNOWN") if fresh else "STALE", ms=s.get("ms",{}) if fresh else {},
-                       loss=s.get("failures",0), recovery=s.get("recovery_s",0),
-                       mode=hybrid["mode"],profile=hybrid.get("profile","standard"),probe=hybrid.get("probe",0),
-                       advanced=fresh and s.get("operator")==51)
-        if c["write"]:
-            details["actions"].append("monitor")
-            if fresh and details["path"] not in ("ERROR","STALE"):
-                details["actions"].append("auto")
-                if c["pilot"] and hybrid["mode"]=="monitor":
-                    details["actions"].append("pilot")
-                if details["advanced"] and hybrid["mode"]!="pilot":
-                    details["actions"].extend(PROFILES)
-                    if hybrid["mode"]=="auto" and s["path"]=="UDP" and details["ms"].get(DEV) is not None:
-                        details["actions"].append("maint")
-    else:
-        routes={c["master"]:peer(c["master"],base)}
-        lb=CFG/"lb.conf"
-        if lb.is_file():
-            lst=kv(lb)["LB_IFACES"].split()
-            if c["master"] in lst:
-                for n in lst[:8]:
-                    if endpoint(n)==c["host"]:
-                        routes[n]=peer(n,meta(n))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            jobs={n:pool.submit(probe,n,t,0) for n,t in routes.items()}
-            checks={n:r.result() for n,r in jobs.items()}
-        details.update(path="AWG",mode="AWG",ms=checks)
-    if c["write"] and c.get("can_restart"):
-        details["actions"].append("restart")
-    return details
-
-def change_profile(name):
-    need(name in PROFILES,"Invalid profile")
-    with lock("route.lock"):
-        hybrid=read(CONFIG)
-        need(hybrid.get("role")=="iran" and hybrid["mode"] in ("monitor","auto"),"Finish the pilot first")
-        need(read(STATE).get("operator")==51, "Update the monitor first")
-        hybrid["profile"]=name
-        atomic(CONFIG,hybrid)
-
-def maintenance():
-    c=read(CONFIG)
-    need(c.get("mode")=="auto" and c.get("role")=="iran","Only available in auto mode")
-    g=group(c)
-    preflight(c,g)
-    good,backup=healthy(measure(c,g))
-    need(good and backup,"Both paths must be healthy")
-    with lock("route.lock"):
-        need(read(CONFIG)==c and read(STATE).get("operator")==51,"Recheck settings")
-        c.update(manual_boot=BOOT.read_text().strip(), manual_end=MONO()+300)
-        atomic(CONFIG,c)
-
-def restart_one(c):
-    need(c.get("can_restart"),"Restarts disabled")
-    selected(c)
-    name=iface(c["master"])
-    unit="awg-quick@"+name+".service"
-    need(cmd("systemctl","is-enabled","--quiet",unit,check=False).returncode==0,"Not a managed interface")
-    stampfile=LINKRUN/"restart"
-    now=MONO()
-    need(now-read(stampfile).get("when",-300)>=180,"Cooldown")
-    with Path("/run/awg-rotate-"+name+".lock").open("a") as f:
-        fcntl.flock(f,fcntl.LOCK_EX | fcntl.LOCK_NB)
-        atomic(stampfile,{"when":now})
-        cmd("systemctl","restart",unit,timeout=22)
-        cmd("systemctl","is-active","--quiet",unit)
-    return "restarted"
-
-def run_action(c, name):
-    need(c.get("write") is True and name in ACTIONS,"Command forbidden")
-    # No user-supplied shell, paths, services, addresses or port numbers.
-    with (RUN/"menu.lock").open("a") as admin_lock:
-        fcntl.flock(admin_lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
-        current=read(PARAMS)
-        need(current==c,"Local policy changed")
-        info=route_info(c)
-        need(name in info["actions"],"Action unavailable")
-        if name=="restart":
-            return restart_one(c)
-        if name=="maint":
-            maintenance()
-            return "saved"
-        if name in PROFILES:
-            change_profile(name)
-            return "saved"
-        if name=="monitor" and info["mode"]=="auto":
-            need(any(v is not None for n,v in info["ms"].items() if n!=DEV),"No working primary")
-        mode(name,c["pilot"] if name=="pilot" else 0,confirmed=True)
-        return "saved"
-
-def touch_report(folder):
-    # Local proof of an authenticated exchange, never a saved token or command.
-    try:
-        (folder/"last-report").touch(mode=0o600)
-    except OSError:
-        pass
-
-def link_loop(folder):
-    ctx=secure_context(folder,False)
-    stats=Stats()
-    last_error=-90
-    last=None
-    seen=collections.deque(maxlen=64)
-    while True:
-        t=MONO()
-        try:
-            c=read(PARAMS)
-            need(c["side"]=="iran","Wrong role")
-            try:
-                info=route_info(c)
-            except Exception:
-                info={"master":c["master"],"ms":{},"path":"ERROR","actions":[],"mode":"unknown","controls":False}
-            names=list(dict.fromkeys([c["master"],*info["ms"]]))[:9]
-            frame={"nonce":secrets.token_hex(16),"info":info,"system":stats.sample(names),"ack":last}
-            sent=MONO()
-            job=push((c["host"],c["port"]),ctx,frame).get("job")
-            touch_report(LINKRUN)
-            if last_error>=0:
-                print("Authenticated report link restored",flush=True)
-                last_error=-90
-            if job:
-                jid=job.get("id","")
-                act=job.get("action","")
-                need(re.fullmatch(r"[0-9a-f]{24}",jid) and act in ACTIONS,"Invalid request")
-                if jid not in seen and MONO()-sent<5:
-                    seen.append(jid)
-                    try:
-                        result=run_action(c,act)
-                    except Exception as exc:
-                        print("Rejected or failed:",act,type(exc).__name__,flush=True)
-                        result="failed"
-                    last={"id":jid,"result":result}
-                    print("Operator action",act,result,flush=True)
-                    continue
-        except Exception as exc:
-            if t-last_error>=60:
-                print("Cannot report to operator:",type(exc).__name__,flush=True)
-                last_error=t
-        time.sleep(max(.1,t+5-MONO()))
-
-def human(n):
-    if not isinstance(n,(int,float)) or n<0:
-        return "—"
-    for unit in ("B","KiB","MiB","GiB","TiB","PiB"):
-        if n<1024 or unit=="PiB":
-            return f"{n:.1f} {unit}"
-        n/=1024
-
-def fa_host(d):
-    return "   ·   ".join(f"{key} {d.get(k)}%" if d.get(k) is not None else key+" —" for k,key in (("cpu","CPU"),("ram","RAM"),("disk","دیسک")))
-
-def keyboard(rows):
-    return {"inline_keyboard":[[{"text":t,"callback_data":k} for t,k in row] for row in rows]}
-
-def tg(token,method,**payload):
-    timeout=payload.get("timeout",0)+9
-    con=http.client.HTTPSConnection("api.telegram.org",timeout=timeout,context=ssl.create_default_context())
-    try:
-        con.request("POST","/bot"+token+"/"+method,json.dumps(payload).encode(),{"Content-Type":"application/json"})
-        response=con.getresponse()
-        obj=json.loads(response.read(2*1024*1024))
-        if response.status!=200 or not obj.get("ok"):
-            raise RuntimeError("Telegram API status "+str(response.status))
-        return obj["result"]
-    finally:
-        con.close()
-
-def route_ok(ms):
-    awg=[v for n,v in ms.items() if re.fullmatch(r"awg[0-9]{1,3}",n)]
-    return any(v is not None for v in awg), ms.get(DEV) is not None
-
-class Operator:
-    def __init__(self,c,folder):
-        self.c=c
-        self.admin=clean_id(c["admin"])
-        self.file=folder/"events.json"
-        saved=read(self.file)
-        self.log=collections.deque(saved.get("log",[]),maxlen=40)
-        self.mute=saved.get("mute",0)
-        self.out=queue.Queue(64)
-        self.guard=threading.RLock()
-        self.pending=self.job=self.latest=self.received=None
-        self.began=MONO()
-        self.lost=False
-        self.problems={}
-        self.local={}
-        # Telegram may pick a new random update id after an extended idle period.
-        self.offset=saved.get("offset") if time.time()-saved.get("updated",0)<6*86400 else None
-        self.updated=saved.get("updated",0)
-        self.alert_path=None
-        self.threshold=saved.get("threshold",90)
-        self.logname="نت‌پلاس | "+c["title"]
-    def store(self):
-        atomic(self.file,{"log":list(self.log),"mute":self.mute,"threshold":self.threshold,"offset":self.offset,"updated":self.updated})
-    def note(self,text,alert=True,force=False):
-        msg=stamp()+"  "+text
-        self.log.append(msg)
-        self.store()
-        if alert and (force or time.time()>=self.mute):
-            try:
-                self.out.put_nowait(self.logname+"\n"+msg)
-            except queue.Full:
-                print("Notification buffer full",flush=True)
-    def online(self):
-        return self.received is not None and MONO()-self.received<30
-    def issue(self,key,bad,after,down,up):
-        count,alerted=self.problems.get(key,(0,False))
-        count=count+1 if bad else 0
-        if count>=after and not alerted:
-            self.note(down)
-            alerted=True
-        elif not bad and alerted:
-            self.note(up)
-            alerted=False
-        self.problems[key]=(count,alerted)
-    def check_resources(self,d,site):
-        for metric,name in (("cpu","پردازنده"),("ram","حافظه"),("disk","دیسک")):
-            value=d.get(metric)
-            if value is not None:
-                key=site+metric
-                margin=5 if self.problems.get(key,(0,False))[1] else 0
-                self.issue(key,value>=self.threshold-margin,3,f"⚠️ مصرف {name} {site} به {value}٪ رسید",
-                           f"🟢 مصرف {name} {site} کاهش یافت")
-    def report(self,frame):
-        with self.guard:
-            info=frame["info"]
-            ms=info["ms"]
-            need(isinstance(ms,dict) and len(ms)<=9 and info.get("path") in LABELS,"Invalid report")
-            need(all(re.fullmatch(r"awg[0-9]{1,3}|nptcp0",x) and (y is None or type(y) in (int,float)) for x,y in ms.items()),"Invalid measurement")
-            need(isinstance(info["actions"],list) and all(x in ACTIONS for x in info["actions"]),"Unknown action")
-            now=MONO()
-            if self.lost:
-                self.note("🟢 ارتباط پایش ایران دوباره برقرار شد")
-            if self.received is None and not self.lost:
-                self.note("✅ اولین گزارش ایران دریافت شد")
-            self.received,self.lost,self.latest=now,False,frame
-            touch_report(self.file.parent)
-            path=info["path"]
-            if self.alert_path!=path:
-                previous=self.alert_path
-                self.alert_path=path
-                if previous or path not in ("UDP","AWG","MONITOR"):
-                    self.note("تغییر وضعیت\n"+(LABELS[previous]+" ← " if previous else "")+LABELS[path])
-            if ms:
-                primary,tcp=route_ok(ms)
-                self.issue("awg",not primary,3,"🔴 هیچ‌کدام از تونل‌های اصلی پاسخ نمی‌دهد","🟢 مسیر اصلی دوباره پاسخ می‌دهد")
-                if DEV in ms:
-                    self.issue("tcp",not tcp,3,"🟠 سه بررسی ناموفق زاپاس TCP","🟢 زاپاس TCP بازیابی شد")
-            self.check_resources(frame["system"],"ایران")
-            ack=frame.get("ack") or {}
-            job=self.job
-            if job and job["sent"] and ack.get("id")==job["id"]:
-                result={"saved":"✅ تنظیم در ایران ثبت شد. وضعیت زنده را بررسی کن.",
-                        "restarted":"✅ سرویس راه‌اندازی مجدد شد. پاسخ مسیر را بررسی کن."}.get(ack.get("result"),
-                        "❌ درخواست رد شد یا اجرا نشد. وضعیت و لاگ سرویس ایران را بررسی کن.")
-                self.note(ACTIONS[job["action"]]+"\n"+result,force=True)
-                self.job=None
-            self.expire()
-            if self.job and not self.job["sent"]:
-                j=self.job
-                if j["action"] not in info["actions"] or self.signature()!=j["sig"]:
-                    self.note("عملیات لغو شد، وضعیت یا مجوز ایران تغییر کرده است.",force=True)
-                    self.job=None
-                    return None
-                j["sent"]=True
-                j["until"]=now+45
-                return {"id":j["id"],"action":j["action"]}
-        return None
-    def expire(self):
-        now=MONO()
-        if self.pending and now>=self.pending["until"]:
-            self.pending=None
-        if self.job and now>=self.job["until"]:
-            self.note("⚠️ نتیجهٔ اجرا مشخص نیست. وضعیت زنده را بررسی کن." if self.job["sent"] else
-                      "درخواست پیش از تحویل منقضی شد.",force=True)
-            self.job=None
-    def tick(self):
-        with self.guard:
-            self.expire()
-            if not self.lost and MONO()-(self.received if self.received is not None else self.began)>=30:
-                self.lost=True
-                self.pending=None
-                self.note("🔴 ۳۰ ثانیه است از ایران گزارشی نرسیده. سرور، ارتباط بین دو سمت یا سرویس گزارش‌گیری را بررسی کن.")
-    def signature(self):
-        i=self.latest["info"]
-        return tuple(str(i.get(k)) for k in ("master","mode","path","profile","pilot","keep","forward","probe"))
-    def authorized(self,update):
-        q=update.get("callback_query")
-        m=q.get("message",{}) if q else update.get("message",{})
-        sender=(q or m).get("from",{})
-        chat=m.get("chat",{})
-        return (chat.get("type")=="private" and sender.get("id")==chat.get("id")==self.admin
-                and not sender.get("is_bot") and "via_bot" not in m)
-    def screen(self,key):
-        with self.guard:
-            self.expire()
-            body,rows=self.view(key)
-            return self.logname+"\n\n"+body[:3650],keyboard(rows)
-    def view(self,key):
-        i=self.latest["info"] if self.latest else {}
-        ms=i.get("ms",{})
-        age=round(MONO()-self.received) if self.received is not None else None
-        link=("🟢 ایران متصل" if self.online() else "🔴 گزارش ایران در دسترس نیست")
-        link+=f"  ·  {age} ثانیه پیش" if age is not None else ""
-        stale="" if self.online() else "⚠️ گزارش ایران تازه نیست\n"
-        if key=="home":
-            lines=[link]
-            if i:
-                lines += [stale+LABELS[i["path"]], "حالت تنظیم‌شده   "+i["mode"]]
-                if ms:
-                    primary,tcp=route_ok(ms)
-                    lines.append(("🟢" if primary else "🔴")+" مسیر اصلی  ·  "+str(sum(x is not None for n,x in ms.items() if n!=DEV))+" تونل پاسخ‌گو")
-                    if DEV in ms:
-                        lines.append(("🟢" if tcp else "🔴")+" مسیر زاپاس TCP")
-                if i.get("hybrid"):
-                    lines.append(f"خطاهای پیاپی {i.get('loss',0)}  ·  پایداری {i.get('recovery',0)} ثانیه")
-                lines.append("🔐 مدیریت فعال" if i.get("controls") else "🔒 فقط مشاهده")
-            if self.job:
-                lines.append("⏳ منتظر نتیجهٔ درخواست")
-            if self.mute>time.time():
-                lines.append("🔕 اعلان‌ها موقتاً بی‌صدا هستند")
-            lines+=["","زمان تهران   "+stamp()]
-            return "\n".join(lines),MENU
-        if key=="history":
-            return "📋 آخرین رخدادها به وقت تهران\n"+"\n".join(reversed(list(self.log)[-14:])),BACK
-        if key=="help":
-            return ("راهنمای مدیریت\n\nگزارش ایران هر ۵ ثانیه می‌رسد. عدد زمان پاسخ از سمت ایران اندازه‌گیری می‌شود.\n"
-                    "دکمهٔ وضعیت زنده آخرین نمونه را نشان می‌دهد. هر تغییر تونل تأیید جداگانه می‌خواهد.\n"
-                    "توقف کامل و راه‌اندازی ربات از گزینهٔ ۱۸ در سرور خارج انجام می‌شود.\n"
-                    "قطع گزارش الزاماً به معنی خاموش شدن سرور نیست.\n\n/start   منوی اصلی\n/status   وضعیت\n/traffic   مصرف\n/cancel   لغو تأیید"),BACK
-        if key in ("system","usage","tunnels"):
-            text=[link]
-            if key=="tunnels" and i:
-                text.extend([stale+"🌐 مسیرها از سمت ایران",f"اصلی   {i['master']}  ·  UDP {i.get('port','—')}  ·  MTU {i.get('mtu','—')}"])
-                for dev,delay in ms.items():
-                    text.append(f"{dev}   "+(f"{delay} ms" if delay is not None else "🔴 بدون پاسخ"))
-                text+=["پورت‌های فوروارد   "+str(i.get("forward","—"))[:140],"رزرو TCP   "+str(i.get("keep","—"))[:140]]
-                if i.get("hybrid"):
-                    f,s=PROFILES.get(i.get("profile"),(3,60))
-                    text+=[f"آستانه   {f} خطا   ·   بازگشت {s} ثانیه", "روش بررسی   "+("TCP "+str(i["probe"]) if i.get("probe") else "پینگ")]
-                    if i.get("controls") and not i.get("advanced") and i["path"] not in ("STALE","ERROR"):
-                        text.append("برای تنظیم حساسیت و حالت نگهداری، پایشگر ایران را از گزینهٔ ۱۸ بخش ۱۰ به‌روز کن.")
-                if self.local.get("net"):
-                    text+=["","رابط‌های خارج   "+", ".join(n+(" 🟢" if v["up"] else " ⚪") for n,v in self.local["net"].items())]
-            elif key!="tunnels":
-                for region,stats in (("🇮🇷 ایران",self.latest.get("system") if self.latest else None),("🌍 خارج",self.local)):
-                    text.extend(["",region])
-                    if not stats:
-                        text.append("هنوز نمونه‌ای نرسیده")
-                    elif key=="system":
-                        text.append(fa_host(stats))
-                    else:
-                        for dev,d in stats["net"].items():
-                            text.append(dev+"    "+(str(d.get("mbps","—"))+" Mb/s" if d["up"] else "غیرفعال"))
-                            if d.get("daily"):
-                                rx,tx,month=d["daily"]
-                                text.append(f"امروز ↓ {human(rx)}   ↑ {human(tx)}   ·   ماه {human(month)}")
-                            else:
-                                text.append("از شروع رابط ↓ "+human(d.get("rx"))+"   ↑ "+human(d.get("tx")))
-                if key=="usage":
-                    text+=["","سرعت مجموع رفت و برگشت است. آمار روز و ماه بر اساس ساعت هر سرور و vnStat است. شمارنده‌ها را برای صورتحساب با هم جمع نکن."]
-            return "\n".join(text),[[("🔄 تازه‌سازی",key)]]+BACK
-        if key in ("mute","unmute","alerts","threshold80","threshold90","threshold95","test"):
-            if key in ("mute","unmute"):
-                self.mute=time.time()+3600 if key=="mute" else 0
-                self.note("هشدارها یک ساعت بی‌صدا شدند" if key=="mute" else "هشدارها فعال شدند",False)
-            elif key.startswith("threshold"):
-                self.threshold=int(key[-2:])
-                self.note(f"آستانهٔ مصرف منابع به {self.threshold}٪ تغییر کرد",False)
-            elif key=="test":
-                self.note("✅ تست اعلان سرور خارج",force=True)
-            left=int(self.mute-time.time())
-            state=f"🔕 سکوت تا {1+left//60} دقیقهٔ دیگر" if left>0 else "🔔 هشدارها فعال‌اند"
-            return state+f"\nآستانهٔ پردازنده، رم و دیسک {self.threshold}٪ در سه نمونهٔ پی‌درپی است. بی‌صدا کردن شامل قطعی هم می‌شود. نتیجهٔ فرمان همچنان ارسال می‌شود.",[
-                [("🔕 سکوت ۱ ساعته","mute"),("🔔 فعال‌سازی","unmute")],
-                [("۸۰٪","threshold80"),("۹۰٪","threshold90"),("۹۵٪","threshold95")],
-                [("پیام آزمایشی","test")]]+BACK
-        if key=="cancel":
-            self.pending=None
-            return ("درخواست قبلاً تأیید شده است. وضعیت را بررسی کن." if self.job else "تأیید قبلی لغو شد."),BACK
-        if key=="manage" or key.startswith(("act:","yes:")):
-            if not self.online():
-                return "گزارش تازه از ایران ندارم. هیچ تغییری در صف قرار نگرفت.",BACK
-            if self.job:
-                return "یک درخواست در حال بررسی است. منتظر نتیجه بمان.",BACK
-            valid=i["actions"]
-            if not valid:
-                return "کنترل فعالی در دسترس نیست. مجوزهای گزینهٔ ۱۸ بخش ۸ در ایران، مسیر و پایشگر را بررسی کن.",BACK
-            if key=="manage":
-                rows=[]
-                for name in ("auto","monitor","maint","pilot","fast","standard","slow","restart"):
-                    if name in valid:
-                        rows.append([(ACTIONS[name]+(f" · {i['pilot']}" if name=="pilot" else ""),"act:"+name)])
-                return f"⚙️ مدیریت ایران   ·   {i['master']}\n{LABELS[i['path']]}\nهر تغییر نیاز به تأیید دارد.",rows+BACK
-            if key.startswith("act:"):
-                a=key[4:]
-                if a not in valid:
-                    return "این گزینه دیگر در دسترس نیست.",BACK
-                code=secrets.token_hex(10)
-                self.pending={"code":code,"action":a,"until":MONO()+45,"sig":self.signature()}
-                hint={"maint":"همهٔ اتصال‌های جدید مشمول تا ۵ دقیقه روی زاپاس می‌روند. با قطع زاپاس یا پایان مهلت، انتخاب مسیر دوباره خودکار می‌شود.",
-                      "monitor":"سوییچ خودکار غیرفعال می‌شود و اتصال‌های جدید به مسیر اصلی می‌روند.",
-                      "auto":"در صورت اختلال، اتصال‌های جدید جابه‌جا می‌شوند. اگر هر دو مسیر قطع باشند، درخواست‌های مشمول موقتاً متوقف می‌شوند.",
-                      "pilot":f"فقط اتصال‌های جدید پورت {i['pilot']} موقتاً به زاپاس منتقل می‌شوند.",
-                      "restart":"ممکن است ارتباط مشتری‌های این تونل قطع شود. محدودیت یک بار در ۳ دقیقه است."}
-                return ("تأیید تغییر در ایران   ·   "+i["master"]+"\n"+ACTIONS[a]+"\n"+hint.get(a,"آستانهٔ قطع و زمان بازگشت تغییر می‌کند.")+
-                        "\nمهلت تأیید ۴۵ ثانیه است."),[[("✅ تأیید","yes:"+code),("لغو","cancel")]]
-            p=self.pending
-            if not p or key!="yes:"+p["code"]:
-                return "تأیید قدیمی یا مصرف‌شده است.",BACK
-            self.pending=None
-            if p["action"] not in valid or self.signature()!=p["sig"]:
-                return "وضعیت تغییر کرده. دوباره بررسی کن.",BACK
-            self.job={"id":secrets.token_hex(12),"action":p["action"],"sig":p["sig"],"until":MONO()+15,"sent":False}
-            self.note("تأیید مدیر برای "+ACTIONS[p["action"]],False)
-            return "⏳ درخواست تأیید شد. منتظر نتیجهٔ سرور ایران بمان.",BACK
-        return "از منوی اصلی استفاده کن.",MENU
-
-    def api(self,method,**payload):
-        return tg(self.c["token"],method,**payload)
-    def update(self,u):
-        if not self.authorized(u):
-            return
-        cb=u.get("callback_query")
-        if cb:
-            # Expired callback IDs fail closed, including stale queued presses.
-            self.api("answerCallbackQuery",callback_query_id=cb["id"])
-            action=cb.get("data","")
-            if not isinstance(action,str) or len(action)>64:
-                return
-        else:
-            m=u["message"]
-            if time.time()-m.get("date",0)>120:
-                return
-            action={"/status":"home","/start":"home","/traffic":"usage","/cancel":"cancel","/help":"help"}.get(m.get("text"),"home")
-        body,keys=self.screen(action)
-        self.api("sendMessage",chat_id=self.admin,text=body,reply_markup=keys)
-    def poll(self):
-        delay=2
-        while True:
-            try:
-                payload={"timeout":25,"allowed_updates":["message","callback_query"],"limit":50}
-                if self.offset is not None:
-                    if time.time()-self.updated<6*86400:
-                        payload["offset"]=self.offset
-                    else:
-                        self.offset=None
-                records=self.api("getUpdates",**payload)
-                for u in records:
-                    with self.guard:
-                        if self.offset is not None and u["update_id"]<self.offset:
-                            continue
-                        self.offset=u["update_id"]+1
-                        self.updated=time.time()
-                        if self.authorized(u):
-                            self.store()
-                    try:
-                        self.update(u)
-                    except Exception as exc:
-                        print("Telegram update not completed:",type(exc).__name__,flush=True)
-                delay=2
-            except Exception as exc:
-                print("Telegram polling unavailable. Check token, network or duplicate bot:",type(exc).__name__,flush=True)
-                time.sleep(delay)
-                delay=min(60,delay*2)
-    def notifications(self):
-        while True:
-            msg=self.out.get()
-            for delay in (0,5,15,45):
-                time.sleep(delay)
-                try:
-                    self.api("sendMessage",chat_id=self.admin,text=msg)
-                    time.sleep(1.05)
-                    break
-                except Exception:
-                    if delay==45:
-                        print("Notification delivery failed. Check Telegram access and /start.",flush=True)
-    def housekeeping(self):
-        stats=Stats()
-        last=-90
-        while True:
-            try:
-                self.tick()
-                if MONO()-last>=5:
-                    last=MONO()
-                    all_if=sorted(p.name for p in Path("/sys/class/net").glob("awg*") if re.fullmatch("awg[0-9]{1,3}",p.name))
-                    names=list(dict.fromkeys([self.c["foreign"],DEV]+all_if))[:9]
-                    snap=stats.sample(names)
-                    with self.guard:
-                        self.local=snap
-                        self.check_resources(snap,"خارج")
-                        self.issue("fr",not snap["net"][self.c["foreign"]]["up"],3,"🔴 رابط اصلی خارج غیرفعال است","🟢 رابط اصلی خارج فعال شد")
-            except Exception as exc:
-                print("Local sampling failed:",type(exc).__name__,flush=True)
-            time.sleep(1)
-
-def run_bot(folder,storage):
-    c=read(folder/"config.json")
-    need(c.get("side")=="foreign","Expected foreign bot credentials")
-    secure=secure_context(folder,True)
-    manager=Operator(c,storage)
-    with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
-        listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-        listener.bind(("0.0.0.0",number(c["port"],1024)))
-        listener.listen(12)
-        ipv4(c["source"])
-        manager.note("🟢 پایشگر خارج روشن شد. برای منو /start را بفرست.")
-        for fn in (manager.poll,manager.notifications,manager.housekeeping):
-            threading.Thread(target=fn,daemon=True).start()
-        err=-90
-        while True:
-            raw,addr=listener.accept()
-            with raw:
-                if addr[0]!=c["source"]:
-                    continue
-                try:
-                    handle_report(raw,addr,c["source"],secure,manager.report)
-                except Exception as exc:
-                    if MONO()-err>=60:
-                        print("Rejected or incomplete report:",type(exc).__name__,flush=True)
-                        err=MONO()
-
-def op_unit(side):
-    foreign=side=="foreign"
-    mode_name="operator-bot" if foreign else "operator-link"
-    description="Telegram manager" if foreign else "outbound reports"
-    if foreign:
-        extra="DynamicUser=yes\nStateDirectory=netplas-bot\nStateDirectoryMode=0700\n"
-        for filename in ("config.json","local.crt","local.key","peer.crt"):
-            extra+=f"LoadCredential={filename}:{ADMIN}/{filename}\n"
-        extra+="ProtectSystem=strict\nCapabilityBoundingSet=\n"
-    else:
-        extra="""RuntimeDirectory=netplas-link
-RuntimeDirectoryMode=0700
-ProtectSystem=full
-ReadWritePaths=-/etc/netplas-hybrid
-CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_DAC_OVERRIDE
-"""
-    return f"""[Unit]
-Description=Netplas {description} (5.1)
-Wants=network-online.target
-After=network-online.target
-StartLimitIntervalSec=120
-StartLimitBurst=8
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/python3 -I -u {PROGRAM} {mode_name}
-{extra}Restart=on-failure
-RestartSec=5
-NoNewPrivileges=yes
-ProtectHome=yes
-PrivateTmp=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-RestrictSUIDSGID=yes
-LockPersonality=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
-UMask=0077
-TimeoutStopSec=15
-
-[Install]
-WantedBy=multi-user.target
-"""
-
-def op_svc(c):
-    return BOT if c["side"]=="foreign" else LINK
-
-def op_private():
-    ADMIN.mkdir(mode=0o700,exist_ok=True)
-    s=ADMIN.stat()
-    need(not ADMIN.is_symlink() and s.st_uid==0 and s.st_mode & 0o077==0, "Insecure operator folder")
-
-def op_require(side):
-    need(not PARAMS.exists(),"Local side already configured. See 18 > 6.")
-    need(Path("/run/systemd/system").is_dir() and shutil.which("openssl"),"Requires systemd and openssl")
-    need(not PROGRAM.exists() and not (UNITS/BOT).exists() and not (UNITS/LINK).exists(),"Existing operator files. Check prior installation.")
-    if side=="foreign":
-        need(int(cmd("systemctl","--version").stdout.split()[1])>=247,"Foreign host requires systemd 247+ for credentials")
-    else:
-        need(shutil.which("ping"),"Install iputils-ping on Iran")
-
-def op_access(c):
-    c=dict(c)
-    c.update(write=False,can_restart=False,pilot=0)
-    if input("Permit confirmed tunnel changes by this paired admin? [y/N] ").strip().lower()=="y":
-        c["write"]=True
-        c["can_restart"]=input("Also permit restarting ONLY "+c["master"]+" on Iran? May interrupt customers. [y/N] ").strip().lower()=="y"
-        hybrid=read(CONFIG)
-        if hybrid.get("role")=="iran" and hybrid.get("master")==c["master"] and hybrid.get("peerfp"):
-            raw=input("One pre-approved forwarded test port [Enter = no pilot]: ").strip()
-            if raw:
-                c["pilot"]=number(raw)
-                allow_test(group(hybrid),c["pilot"])
-    return c
-
-def op_install(c):
-    name=op_svc(c)
-    path=UNITS/name
-    need(not path.exists() and not PROGRAM.exists(),"Operator files already exist")
-    PROGRAM.parent.mkdir(mode=0o755,parents=True,exist_ok=True)
-    s=PROGRAM.parent.stat()
-    need(s.st_uid==0 and not PROGRAM.parent.is_symlink() and not s.st_mode&0o022,"Unsafe program directory")
-    PROGRAM.parent.chmod(0o755)
-    atomic(PARAMS,c)
-    try:
-        atomic(PROGRAM,Path(__file__).read_text(encoding="utf-8"),0o644)
-        atomic(path,op_unit(c["side"]),0o644)
-        cmd("systemctl","daemon-reload",timeout=30)
-    except BaseException:
-        print("Incomplete installation. Use 18 > 9 for local cleanup.")
-        raise
-    print("Installed",name,"(off). Use 18 > 4 to enable it and 18 > 5 to stop it.")
-
-def op_toggle(c,start):
-    unit=op_svc(c)
-    path=UNITS/unit
-    need(path.exists() and str(PROGRAM) in path.read_text(),"Pairing incomplete or unknown unit")
-    if start:
-        cmd("systemctl","reset-failed",unit,check=False)
-        cmd("systemctl","enable","--now",unit,timeout=40)
-        time.sleep(1.6)
-        need(cmd("systemctl","is-active","--quiet",unit,check=False).returncode==0,"Startup failed. See journalctl -u "+unit)
-        print(unit,"is ON and enabled on boot. Check status and /start.")
-    else:
-        cmd("systemctl","disable","--now",unit,timeout=40)
-        need(cmd("systemctl","is-active","--quiet",unit,check=False).returncode!=0,"Unit remains active")
-        print(unit,"is OFF and disabled on boot. AWG and hybrid are unchanged.")
-
-def op_first():
-    op_require("iran")
-    found=sorted(x.stem for x in CFG.glob("awg*.meta") if meta(x.stem).get("ROLE")=="iran")
-    need(found,"Set up AWG first on Iran")
-    choice=read(CONFIG).get("master") or found[0]
-    print("Iran AWG interfaces:",", ".join(found))
-    n=iface(input("Main interface ["+choice+"]: ").strip() or choice)
-    need(n in found,"Select an existing Iran interface")
-    c=dict(side="iran",master=n,idx=number(meta(n)["IDX"],0,255),host=endpoint(n))
-    selected(c)
-    c=op_access(c)
-    c["public"]=pack_pub(issue(ADMIN,"iran"))
-    atomic(PARAMS,c)
-    print("Copy this public NPIR1 request to the foreign terminal (18 > 2):")
-    print(pairing(c))
-
-def credentials():
-    need(sys.stdin.isatty(),"Use an interactive private terminal")
-    print("Use a NEW dedicated @BotFather bot. Do not enter a sales or support bot token.")
-    token=clean_token(getpass.getpass("Dedicated bot token (hidden): ").strip())
-    admin=clean_id(input("Owner numeric Telegram USER ID (private chat): ").strip())
-    try:
-        info=tg(token,"getMe")
-        hook=tg(token,"getWebhookInfo")
-    except Exception as exc:
-        raise ValueError("Cannot verify token or Telegram API from this host. "+type(exc).__name__) from None
-    need(info.get("is_bot") and "url" in hook and not hook["url"],"This bot has a webhook or is invalid. No webhook changed.")
-    print("Bot @"+info["username"],"  private admin ID:",admin)
-    need(input("Confirm this bot is dedicated to this pair and ID is correct [y/N]: ").lower().strip()=="y","Cancelled")
-    return {"token":token,"admin":admin}
-
-def op_foreign():
-    op_require("foreign")
-    idx,peer_der=request_info(input("Paste public NPIR1 code from Iran: "))
-    names=[p.stem for p in CFG.glob("awg*.meta") if meta(p.stem).get("ROLE")=="foreign" and meta(p.stem).get("IDX")==str(idx)]
-    need(len(names)==1,"No unique foreign AWG interface with this index")
-    c=dict(side="foreign",idx=idx,foreign=names[0],request=hashlib.sha256(peer_der).hexdigest())
-    c["source"]=ipv4(input("Iran public egress IPv4 for this management link: ").strip())
-    c["port"]=number(input("Dedicated FOREIGN report TCP port [21195]: ").strip() or "21195",1024)
-    need(c["port"] not in ssh_ports() and c["port"]!=read(CONFIG).get("port"),"Reserved port")
-    tcp_available(c["port"])
-    c["title"]=input("Display label [Iran-01]: ").strip() or "Iran-01"
-    need(re.fullmatch(r"[\w .-]{1,32}",c["title"]),"Use letters, numbers, spaces or .-_")
-    c.update(credentials())
-    c["public"]=pack_pub(issue(ADMIN,"foreign"))
-    atomic(ADMIN/"peer.crt",ssl.DER_cert_to_PEM_cert(peer_der))
-    secure_context(ADMIN,True)
-    op_install(c)
-    print("Allow only",c["source"],"to reach TCP",c["port"],"on this host and at the provider. No firewall rules changed.")
-    print("Copy this public NPFR1 response to Iran (18 > 3):")
-    print(pairing(c))
-
-def op_finish(c):
-    need(c.get("side")=="iran" and "port" not in c,"Run step 1 on Iran first")
-    selected(c)
-    c["port"],peer_der=response_info(input("Paste public NPFR1 reply from foreign server: "),c)
-    atomic(ADMIN/"peer.crt",ssl.DER_cert_to_PEM_cert(peer_der))
-    secure_context(ADMIN,False)
-    op_install(c)
-    if CREDS.exists():
-        print("Legacy Iran direct Telegram settings detected. The new link never reads that token.")
-        if input("Delete the old direct notification token from Iran? [y/N] ").lower().strip()=="y":
-            CREDS.unlink(missing_ok=True)
-    print("Use 18 > 4 on both hosts. Telegram's /start goes to your dedicated bot.")
-
-def op_remove(c):
-    need(input("Delete local operator services, local pairing and operator settings only? Type REMOVE: ").strip()=="REMOVE","Cancelled")
-    unit=op_svc(c)
-    path=UNITS/unit
-    if path.exists():
-        op_toggle(c,False)
-        if c["side"]=="foreign":
-            cmd("systemctl","clean","--what=state",unit,timeout=30)
-        path.unlink()
-        cmd("systemctl","daemon-reload",timeout=30)
-    PROGRAM.unlink(missing_ok=True)
-    for name in ("local.key","local.crt","peer.crt","config.json"):
-        (ADMIN/name).unlink(missing_ok=True)
-    print("Local operator removed. AWG and TCP standby untouched. Remove the dedicated firewall allowance as needed.")
-
-def upgrade_watch():
-    path=ETC/"agent.py"
-    c=read(CONFIG)
-    need(c.get("role")=="iran" and c.get("peerfp") and c.get("mode")=="monitor","Switch to monitor with 17 > 7 first")
-    old=path.read_bytes()
-    new=Path(__file__).read_bytes()
-    if old==new:
-        print("Monitor already current.")
-        return
-    need(hashlib.sha256(old).hexdigest()==OLD5,"Unknown or edited agent. Keeping it unchanged.")
-    need(input("Upgrade only the v5.0 Iran monitor for sensitivity profiles? Type UPDATE: ").strip()=="UPDATE","Cancelled")
-    with lock("menu.lock"):
-        need(read(CONFIG)==c and path.read_bytes()==old,"Monitor changed during update")
-        atomic(ETC/"agent-5.0.bak",old.decode(),0o700)
-        atomic(path,new.decode(),0o700)
-        try:
-            cmd("systemctl","restart",WATCH,timeout=40)
-            for _ in range(12):
-                time.sleep(1)
-                if read(STATE).get("operator")==51 and cmd("systemctl","is-active","--quiet",WATCH,check=False).returncode==0:
-                    print("Monitor upgraded. Settings and tunnel keys retained.")
-                    return
-            raise RuntimeError("New monitor did not produce fresh state")
-        except BaseException:
-            atomic(path,old.decode(),0o700)
-            cmd("systemctl","restart",WATCH,timeout=40)
-            print("Rolled back to v5.0 monitor.")
-            raise
-
-def op_menu(choice):
-    op_private()
-    if choice=="menu":
-        print("""
-  NETPLAS 5.1   |   Telegram operator
-  1  IRAN      Create public request and choose permissions
-  2  FOREIGN   Pair, set dedicated bot token and admin ID
-  3  IRAN      Complete pairing
-  4  ON        Start local operator + enable on boot
-  5  OFF       Stop local operator + disable on boot
-  6  STATUS    Local service / public code
-  7  FOREIGN   Change bot token / admin ID
-  8  IRAN      Read-only / controls / restart permission / pilot
-  9  REMOVE    Delete local operator only
- 10  IRAN      Optional 5.0 monitor upgrade for profiles
-  0  Back (exit)
-  ON and OFF affect the operator on THIS host. They never stop a tunnel.""")
-        choice=input("Choose [0-10]: ").strip()
-    if choice in ("0",""):
-        return
-    with lock("operator.lock"):
-        c=read(PARAMS)
-        if choice in ("1","request"):
-            return op_first()
-        if choice in ("2","pair"):
-            return op_foreign()
-        if choice in ("10","upgrade"):
-            return upgrade_watch()
-        if not c and choice in ("6","status"):
-            print("Operator not configured")
-            return
-        need(c,"Pair this server first")
-        if choice in ("3","finish"):
-            return op_finish(c)
-        if choice in ("4","on","5","off"):
-            return op_toggle(c,choice in ("4","on"))
-        if choice in ("6","status"):
-            unit=op_svc(c)
-            print("Local role:",c["side"]," | service:",unit)
-            for query in ("is-active","is-enabled"):
-                print(query,cmd("systemctl",query,unit,check=False).stdout.strip() or "not installed")
-            report_file=(LINKRUN if c["side"]=="iran" else LEDGER)/"last-report"
-            if report_file.is_file():
-                print("Last authenticated report:",max(0,int(time.time()-report_file.stat().st_mtime)),"seconds ago")
-            else:
-                print("No authenticated report recorded here yet.")
-            print("Dedicated TCP port:",c.get("port","awaiting reply"))
-            if c["side"]=="iran":
-                print("Controls:",c["write"],"| Restart:",c.get("can_restart"),"| Test port:",c["pilot"])
-            else:
-                print("Allowed Iran source:",c["source"],"| admin:",c["admin"])
-            print("Certificate:",cmd("openssl","x509","-in",ADMIN/"local.crt","-noout","-enddate").stdout.strip())
-            print("Public pairing code:",pairing(c))
-            print("Logs: journalctl -u",unit,"-n 40 --no-pager")
-        elif choice in ("7","token"):
-            need(c["side"]=="foreign","Token belongs only on foreign host")
-            new=credentials()
-            was_on=cmd("systemctl","is-active","--quiet",BOT,check=False).returncode==0
-            if was_on:
-                op_toggle(c,False)
-            cmd("systemctl","clean","--what=state",BOT,timeout=30)
-            atomic(PARAMS,dict(c,**new))
-            if was_on:
-                op_toggle(c,True)
-            print("Operator credentials changed. Start a private chat with /start.")
-        elif choice in ("8","access"):
-            need(c["side"]=="iran","Permissions belong on the Iran host")
-            new=op_access(c)
-            with lock("menu.lock"):
-                atomic(PARAMS,new)
-            print("Local permissions updated for the next report.")
-        elif choice in ("9","remove"):
-            op_remove(c)
-        else:
-            raise ValueError("Unknown operator command")
-
-def operator_test():
-    """Local only. Real mutually authenticated loopback TLS, fake Telegram and synthetic reports."""
-    count=0
-    def verify(ok,label):
-        nonlocal count
-        need(ok,"Failed: "+label)
-        print("PASS",label)
-        count+=1
-    def reject(fn,label):
-        try:
-            fn()
-        except (ValueError,ssl.SSLError,KeyError,TypeError):
-            verify(True,label)
-            return
-        raise RuntimeError("Not rejected: "+label)
-    with tempfile.TemporaryDirectory() as work:
-        root=Path(work)
-        a,b,rogue=root/"a",root/"b",root/"wrong"
-        for p in (a,b,rogue):
-            p.mkdir(mode=0o700)
-        ir={"side":"iran","idx":0,"public":pack_pub(issue(a,"iran"))}
-        idx,der=request_info(pairing(ir))
-        fr={"side":"foreign","idx":idx,"port":21195,"request":hashlib.sha256(der).hexdigest(),
-            "public":pack_pub(issue(b,"foreign")),"admin":123456789,"title":"Test"}
-        port,pub=response_info(pairing(fr),ir)
-        verify(port==21195 and idx==0,"public credential round-trip")
-        verify("PRIVATE" not in pairing(fr)+pairing(ir) and "123456789" not in pairing(fr),"no bot or server secrets in public codes")
-        reject(lambda:response_info(pairing(fr),dict(ir,idx=5)),"wrong AWG index rejected")
-        reject(lambda:request_info("np; cat /etc/passwd"),"invalid request rejected")
-        issue(rogue,"iran")
-        reject(lambda:response_info(pairing(fr),dict(ir,public=pack_pub(ssl.PEM_cert_to_DER_cert((rogue/"local.crt").read_text())))),"reply cannot pair a different client")
-        atomic(a/"peer.crt",ssl.DER_cert_to_PEM_cert(pub))
-        atomic(rogue/"peer.crt",ssl.DER_cert_to_PEM_cert(pub))
-        atomic(b/"peer.crt",ssl.DER_cert_to_PEM_cert(der))
-        server,client=secure_context(b,True),secure_context(a,False)
-        verify(client[0].check_hostname and client[0].verify_mode==server[0].verify_mode==ssl.CERT_REQUIRED,"two-way certificate requirements")
-        verify((a/"local.key").stat().st_mode&0o777==0o600,"private key permissions")
-        manager=Operator(fr,root)
-        verify(not manager.online() and manager.job is None,"offline on startup")
-        sample={"info":{"master":"awg0","ms":{"awg0":15,"awg100":18,DEV:20},"path":"MONITOR",
-                "hybrid":True,"mode":"monitor","actions":list(ACTIONS),"controls":True,"pilot":25000,"probe":0,"mtu":1380},
-                "system":{"ram":53,"cpu":14,"disk":24,"net":{"awg0":{"daily":[1000,2000,3000],"up":True}}}}
-        def wire_round(creds,allowed="127.0.0.1",ack=None):
-            data=dict(sample,nonce=secrets.token_hex(16),ack=ack)
-            with socket.socket() as sock:
-                sock.bind(("127.0.0.1",0))
-                sock.listen(1)
-                sock.settimeout(4)
-                def incoming():
-                    raw,addr=sock.accept()
-                    with raw:
-                        handle_report(raw,addr,allowed,server,manager.report)
-                with concurrent.futures.ThreadPoolExecutor(1) as pool:
-                    job=pool.submit(incoming)
-                    try:
-                        ans=push(sock.getsockname(),creds,data)
-                    except (OSError,ValueError):
-                        ans=None
-                    try:
-                        job.result(timeout=6)
-                    except (OSError,ValueError):
-                        return None
-                    return ans
-        verify(wire_round(secure_context(rogue,False)) is None and not manager.online(),"untrusted client rejected on loopback")
-        verify(wire_round(client,"192.0.2.4") is None and not manager.online(),"wrong source refused")
-        verify(wire_round(client)["job"] is None and manager.online(),"real encrypted report accepted on loopback")
-        def update(key,who=fr["admin"],kind="private",chat=None):
-            return {"callback_query":{"data":key,"id":"local","from":{"id":who},
-                    "message":{"chat":{"type":kind,"id":chat if chat is not None else who}}}}
-        calls=[]
-        manager.api=lambda method,**payload:calls.append((method,payload))
-        manager.update(update("act:auto",999999999))
-        manager.update(update("act:auto",kind="group"))
-        manager.update(update("act:auto",chat=44444444))
-        verify(not calls and manager.pending is None,"non-owner, group and mismatched chat rejected")
-        manager.update({"message":{"text":"/start","chat":{"id":fr["admin"],"type":"private"},"from":{"id":fr["admin"]},"date":time.time()}})
-        verify(calls[-1][0]=="sendMessage" and "reply_markup" in calls[-1][1],"private /start produces dashboard")
-        for key in ("home","system","tunnels","usage","alerts","manage","history","help"):
-            text,keys=manager.screen(key)
-            verify(0<len(text)<=4096 and all(0<len(btn["callback_data"].encode())<=64 for row in keys["inline_keyboard"] for btn in row),"Telegram screen: "+key)
-        manager.update(update("act:monitor"))
-        p=manager.pending
-        verify(p and not manager.job and calls[-2][0]=="answerCallbackQuery","a button alone does not run an action")
-        manager.update(update("yes:wrong"))
-        verify(not manager.job,"invented confirmation rejected")
-        manager.pending["until"]=MONO()-1
-        manager.update(update("yes:"+p["code"]))
-        verify(not manager.job,"expired confirmation rejected")
-        manager.screen("act:auto")
-        key="yes:"+manager.pending["code"]
-        manager.screen("cancel")
-        manager.screen(key)
-        verify(manager.job is None,"cancel invalidates pending changes")
-        manager.screen("act:restart")
-        key="yes:"+manager.pending["code"]
-        manager.report(dict(sample,info=dict(sample["info"],path="UDP")))
-        manager.screen(key)
-        verify(not manager.job,"state changed before confirmation")
-        manager.report(sample)
-        manager.screen("act:auto")
-        key="yes:"+manager.pending["code"]
-        manager.screen(key)
-        verify(manager.job and manager.job["action"]=="auto","confirmed action queued")
-        j=wire_round(client)["job"]
-        verify(j["action"]=="auto" and "id" in j,"one action delivered over real local TLS")
-        verify(wire_round(client)["job"] is None,"no second delivery")
-        wire_round(client,ack={"id":j["id"],"result":"saved"})
-        manager.screen(key)
-        verify(manager.job is None and manager.pending is None,"acknowledgment and replay protection")
-        manager.screen("act:monitor")
-        manager.screen("yes:"+manager.pending["code"])
-        manager.job["until"]=MONO()-1
-        verify(wire_round(client)["job"] is None and not manager.job,"undelivered command expires")
-        manager.screen("act:auto")
-        manager.screen("yes:"+manager.pending["code"])
-        manager.report(dict(sample,info=dict(sample["info"],actions=[],controls=False)))
-        verify(not manager.job,"permission revocation cancels delivery")
-        manager.screen("act:restart")
-        verify(not manager.pending,"read-only cannot change a tunnel")
-        manager.report(sample)
-        manager.screen("act:__import__('os')")
-        verify(not manager.pending,"unsupported command blocked")
-        reject(lambda:run_action({"write":False},"auto"),"agent enforces local read-only policy")
-        reject(lambda:run_action({"write":True},"shell"),"agent rejects unknown operations")
-        manager.received=MONO()-35
-        manager.tick()
-        before=len(manager.log)
-        manager.tick()
-        verify(manager.lost and len(manager.log)==before,"one alarm per interrupted link")
-        manager.screen("act:auto")
-        verify(manager.pending is None,"no operations with stale data")
-        manager.report(sample)
-        verify(not manager.lost and manager.online(),"report link restored")
-        outage=dict(sample,info=dict(sample["info"],ms={"awg0":None,DEV:None}))
-        for _ in range(3):
-            manager.report(outage)
-        verify(manager.problems["awg"][1] and manager.problems["tcp"][1],"primary and standby failure alarms")
-        manager.report(sample)
-        verify(not manager.problems["awg"][1] and not manager.problems["tcp"][1],"path recovery alarms")
-        manager.screen("mute")
-        qsize=manager.out.qsize()
-        manager.note("local only")
-        verify(qsize==manager.out.qsize(),"mute holds alerts while preserving history")
-        manager.screen("unmute")
-        manager.screen("threshold80")
-        for _ in range(3):
-            manager.check_resources({"cpu":82},"test")
-        verify(manager.problems["testcpu"][1],"resource threshold after 3 reports")
-        manager.check_resources({"cpu":73},"test")
-        verify(not manager.problems["testcpu"][1],"resource alert hysteresis")
-        verify(Operator(fr,root).threshold==80,"preferences persist")
-        for name,(n,stable) in PROFILES.items():
-            pol=Policy(n,stable)
-            seq=[pol.advance(x*5,[],True) for x in range(n)]
-            verify(seq==["UDP"]*(n-1)+["TCP"] and pol.stable==stable,"profile "+name)
-        mc={"mode":"auto","manual_boot":"A","manual_end":300}
-        obs={"awg0":11,DEV:23}
-        verify(decision(mc,Policy(),obs,0,"A")=="MAINT","temporary manual standby")
-        verify(decision(mc,Policy(),obs,300,"A")=="UDP","maintenance timeout restores auto")
-        verify(decision(mc,Policy(),obs,22,"B")=="UDP","maintenance cannot survive reboot")
-        verify(decision(mc,Policy(),{"awg0":1,DEV:None},12,"A")=="UDP","stop maintenance when TCP fails")
-        verify("DynamicUser=yes" in op_unit("foreign") and "LoadCredential" in op_unit("foreign"),"unprivileged bot service, file credentials")
-        verify("LoadCredential" not in op_unit("iran") and "api.telegram" not in op_unit("iran"),"no bot credentials for reporter")
-    print(f"PASS {count}/{count} operator tests. TLS over localhost, simulated Telegram, no live tunnels.")
-
-
-def main():
-    os.umask(0o077)
-    action = sys.argv[1] if len(sys.argv) > 1 else "menu"
-    if action in ("self-test", "bot-test"):
-        if action=="self-test":
-            self_test()
-        operator_test()
-        return
-    if action=="operator-bot":
-        return run_bot(Path(os.environ["CREDENTIALS_DIRECTORY"]),LEDGER)
-    need(os.geteuid() == 0, "Root required")
-    os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    if action == "lab-test":
-        return lab_test()
-    if action == "_isolated_lab":
-        return isolated_lab()
-    for path in (ETC, RUN):
-        path.mkdir(mode=0o700, exist_ok=True)
-        need(not path.is_symlink() and path.stat().st_uid == 0 and not path.stat().st_mode & 0o077,
-             "Expected private root directory " + str(path))
-    if action=="operator-link":
-        return link_loop(ADMIN)
-    if action=="operator":
-        return op_menu(sys.argv[2] if len(sys.argv)>2 else "menu")
-    if action == "watch":
-        watch()
-    elif action == "clear":
-        with lock("route.lock"):
-            clear_route()
-    elif action in ("firewall-on", "firewall-off"):
-        set_firewall(read(CONFIG), action == "firewall-on")
-    else:
-        menu(action)
-
-if __name__ == "__main__":
-    try:
-        main()
-    except (KeyboardInterrupt, EOFError):
-        sys.exit("Cancelled")
-    except (OSError, ValueError, RuntimeError, KeyError, sp.SubprocessError, IndexError) as e:
-        sys.exit("Netplas: " + str(e))
-NETPLAS_STANDBY_PY
-  /usr/bin/python3 -I -u "$tmp/agent.py" "$@"
-)
-case "${1:-}" in
-  --self-test) np_hybrid self-test; exit $? ;;
-  --bot-test) np_hybrid bot-test; exit $? ;;
-  --version) echo "NETPLAS 5.1.0"; exit 0 ;;
-  --help|-h)
-    printf '%s\n' 'NETPLAS 5.1.0 | Run without arguments for the main menu.' \
-      '--self-test  Offline checks. No root required.' \
-      '--lab-test   Root, TUN, OpenVPN 2.5+, nft, iptables-nft, iproute2, ping and util-linux.' \
-      '--bot        Operator menu (18). Shortcuts: request pair finish on off status token access remove upgrade.' \
-      '--bot-test   Local operator tests with real loopback TLS and simulated Telegram.' \
-      '--hybrid     Standby menu. Shortcuts: request listen pair status pilot auto monitor telegram remove.'
-    exit 0 ;;
-esac
 [[ $EUID -eq 0 ]] || die "Run this script as root."
-case "${1:-}" in
-  --bot) np_hybrid operator "${2:-menu}"; exit $? ;;
-  --lab-test) np_hybrid lab-test; exit $? ;;
-  --hybrid)
-    case "${2:-menu}" in
-      menu|request|listen|pair|status|pilot|auto|monitor|telegram|remove) np_hybrid "${2:-menu}"; exit $? ;;
-      *) die "Invalid hybrid command. See --help." ;;
-    esac ;;
-esac
 
 # ---------- helpers ----------
 rnd() { # rnd MIN MAX  -> uniform-ish random integer
@@ -2488,8 +156,6 @@ rot_port() { # rot_port [DAY_OFFSET] -> port for that day
 
 # Every UDP port already claimed by ANOTHER tunnel on this server: the current
 # PORT plus all entries of the rotation pool PORTS, read from each *.meta file.
-# One port per line, unique, sorted. (The tunnel being created has no .meta yet,
-# and $META is excluded anyway so re-runs never conflict with themselves.)
 used_ports() {
   local f v
   for f in "${CFG_DIR}"/*.meta; do
@@ -2707,7 +373,7 @@ gen_profile() {
   while [[ "$H4" == "$H1" || "$H4" == "$H2" || "$H4" == "$H3" ]]; do H4=$(rnd 100000 2147483000); done
 }
 
-# v4.4 layout: new fields are always APPENDED so old fields never shift.
+# v4.5 layout: new fields are always APPENDED so old fields never shift.
 encode_token() {
   printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
     "$TOKEN_VER" "$FOREIGN_IP" "$AWG_PORT" "$FR_PUB" "$PSK" \
@@ -2724,7 +390,7 @@ decode_token() {
   IFS='|' read -r V _ <<< "$raw"
 
   case "$V" in
-    v4.5)  # ...|S3|S4|MTU|PORTS|IDX|ROT_OFFSET
+    v4.5)  # ...|S3|S4|MTU|PORTS|IDX|ROT_OFFSET|PAR_MAX_T
       IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 H1 H2 H3 H4 S3 S4 TOKEN_MTU PORTS TOKEN_IDX ROT_OFFSET PAR_MAX_T <<< "$raw" ;;
     v4.4)  # ...|S1|S2|H1..H4|S3|S4|MTU|PORTS
       IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 H1 H2 H3 H4 S3 S4 TOKEN_MTU PORTS <<< "$raw" ;;
@@ -2879,8 +545,6 @@ have_systemd_unit() {
 }
 
 # Idempotent: safe to call for first start AND for a full restart.
-# When systemd is available the interface is ALWAYS owned by the unit, so
-# `systemctl restart` (watchdog) and `systemctl is-active` (diagnostics) stay truthful.
 bring_up() {
   set -a; . /etc/default/amneziawg 2>/dev/null || true; set +a
 
@@ -2893,7 +557,6 @@ Restart=on-failure
 RestartSec=5
 EOF
     systemctl daemon-reload
-    # clear any leftover (unit state or an interface created outside systemd)
     systemctl stop "awg-quick@${IFACE}" >/dev/null 2>&1 || true
     awg-quick down "$IFACE" >/dev/null 2>&1 || true
     ip link del "$IFACE" >/dev/null 2>&1 || true
@@ -2917,8 +580,7 @@ EOF
   ok "Interface ${IFACE} is up."
 }
 
-# NAT servers keep one conntrack entry per flow; the default table is small and
-# silently drops packets when full. Scaled by RAM, never lowers an existing value.
+# NAT servers keep one conntrack entry per flow; scaled by RAM.
 conntrack_tuning() {
   modprobe nf_conntrack >/dev/null 2>&1 || true
   if [[ ! -e /proc/sys/net/netfilter/nf_conntrack_max ]]; then
@@ -2935,7 +597,6 @@ conntrack_tuning() {
   (( cur > max )) && max=$cur
   hs=$((max / 4))
 
-  # load the module before systemd-sysctl runs at boot, otherwise the keys don't exist yet
   echo "nf_conntrack" > /etc/modules-load.d/nf_conntrack.conf
   echo "options nf_conntrack hashsize=${hs}" > /etc/modprobe.d/awg-nf_conntrack.conf
   cat > /etc/sysctl.d/99-awg-conntrack.conf <<EOF
@@ -2978,8 +639,6 @@ EOF
 }
 
 # ---------- RPS tuning (Iran + foreign) ----------
-# Spreads receive-side processing of the tunnel interfaces (awg*) over all CPUs.
-# The main NIC gets RPS only if it has a single RX queue (NIC_RPS=auto).
 RPS_CONF="/etc/default/awg-rps"
 RPS_POSTUP='PostUp = [ -x /usr/local/bin/awg-rps.sh ] && /usr/local/bin/awg-rps.sh --iface %i || true'
 
@@ -3054,7 +713,6 @@ done
 tune_nic() { # every step is optional: unsupported drivers are skipped
   command -v ethtool >/dev/null 2>&1 || return 0
   local mr mt cr ct args=()
-  # hash UDP on ports too, so parallel tunnels can use different RX queues
   if ethtool -N "$1" rx-flow-hash udp4 sdfn >/dev/null 2>&1 \
      || ethtool -n "$1" rx-flow-hash udp4 2>/dev/null | grep -q 'bytes 0 & 1'; then
     echo "NIC $1: UDP RSS uses IP+port"
@@ -3066,7 +724,7 @@ tune_nic() { # every step is optional: unsupported drivers are skipped
   (( ${mt:-0} > 4096 )) && mt=4096
   (( ${cr:-0} < ${mr:-0} )) && args+=(rx "$mr")
   (( ${ct:-0} < ${mt:-0} )) && args+=(tx "$mt")
-  if (( ${#args[@]} )); then # may reset the link for a moment
+  if (( ${#args[@]} )); then
     ethtool -G "$1" "${args[@]}" >/dev/null 2>&1 && echo "NIC $1: ring ${args[*]}"
   fi
   ethtool -K "$1" rx-udp-gro-forwarding on >/dev/null 2>&1
@@ -3085,7 +743,7 @@ if [[ -n "$nic" && -d "$SYS/$nic/queues" ]]; then
   queues=("$SYS/$nic"/queues/rx-*)
   nic_mask=0
   if [[ "${1:-}" != "--off" ]]; then
-    if [[ "$NIC_RPS" != "off" ]]; then   # auto = on: RPS re-hashes by IP+PORT even if the NIC (e.g. vmxnet3) only hashes IPs
+    if [[ "$NIC_RPS" != "off" ]]; then
       nic_mask=$mask
     fi
   fi
@@ -3172,7 +830,7 @@ rps_menu() {
     e*) read -rp "RPS on main NIC: auto / on / off [auto]: " n
         case "${n,,}" in on|off) n=${n,,} ;; *) n=auto ;; esac
         echo "NIC_RPS=${n}" > "$RPS_CONF"
-        sysctl_tuning     # also applies the new conntrack timeouts
+        sysctl_tuning
         install_rps
         [[ -x "$RPS_BIN" ]] && add_rps_postup
         upgrade_existing ;;
@@ -3202,7 +860,7 @@ set_s4() { # change S4 on an existing tunnel; the value MUST match on both sides
   sed -i '/^S4 *=/d' "$CFG"
   (( new > 0 )) && sed -i "/^S2 *=/a S4 = ${new}" "$CFG"
   exec 9>&-
-  if [[ "$role" == "foreign" ]]; then # keep the stored token in sync
+  if [[ "$role" == "foreign" ]]; then
     decode_token "$(meta_get TOKEN)"
     S4=$new; PORTS=$(meta_get PORTS); PSK=$(meta_get PSK)
     ROT_OFFSET=$(meta_get ROT_OFFSET); ROT_OFFSET=${ROT_OFFSET:-0}
@@ -3213,7 +871,7 @@ set_s4() { # change S4 on an existing tunnel; the value MUST match on both sides
   warn "The tunnel stays down until the OTHER server has S4=${new} too."
 }
 
-# ---------- apply v4.9 changes to already-configured tunnels ----------
+# ---------- apply v4.9+ changes to already-configured tunnels ----------
 upgrade_existing() {
   local x
   for x in $(list_ifaces); do
@@ -3283,6 +941,7 @@ sync_rules() (
       x=$(basename "$f" .meta); [[ "$(meta "$x" ROLE)" == "iran" ]] || continue
       pool=$(meta "$x" PORTS); pool=${pool:-$(meta "$x" PORT)}
       [[ -n "$pool" ]] || continue
+      fip=$(meta "$x" FOREIGN_IP); [[ -n "$fip" ]] && echo "-A $CHAIN -s $fip/32 -j RETURN"
       echo "-A $CHAIN -p udp -m multiport --dports $pool -j RETURN"
     done
     echo "-A $CHAIN -p tcp -m multiport --dports $keep -j RETURN"
@@ -3301,7 +960,6 @@ sync_rules() (
     printf '%s\n' "$rules" > "$RUN/applied"
     logger -t awg-lb "active tunnels: ${members[*]}" 2>/dev/null
   fi
-  # the LB jump must stay above the per-tunnel chains
   if [[ "$(iptables -t nat -S PREROUTING | grep -m1 '^-A')" != "-A PREROUTING -i $nic -j $CHAIN" ]]; then
     while iptables -t nat -D PREROUTING -i "$nic" -j "$CHAIN" 2>/dev/null; do :; done
     iptables -t nat -I PREROUTING 1 -i "$nic" -j "$CHAIN"
@@ -3327,7 +985,6 @@ case "${1:-}" in
         else
           good[$x]=0; bad[$x]=$(( ${bad[$x]:-0} + 1 ))
           (( bad[$x] >= 3 )) && [[ ! -e "$RUN/$x.down" ]] && date +%s > "$RUN/$x.down"
-          # dead for a long time: forget pinned connections so they move over
           (( bad[$x] == 30 )) && conntrack -D --reply-src "$peer" >/dev/null 2>&1
         fi
       done
@@ -3363,7 +1020,8 @@ lb_enable() {
   pick=${pick:-${all[*]}}
   for x in $pick; do
     [[ " ${all[*]} " == *" $x "* ]] || die "'${x}' is not an Iran tunnel here."
-    host=$(sed -n 's/^Endpoint = \(.*\):[0-9]*$/\1/p' "${CFG_DIR}/${x}.conf")
+    host=$(meta_of "${CFG_DIR}/${x}.meta" FOREIGN_IP)
+    [[ -n "$host" ]] || host=$(sed -n 's/^Endpoint = \(.*\):[0-9]*$/\1/p' "${CFG_DIR}/${x}.conf")
     first_host=${first_host:-$host}
     [[ "$host" == "$first_host" ]] || die "All tunnels must go to the SAME foreign server."
     n=$((n + 1))
@@ -3428,7 +1086,7 @@ set_mtu() {
   meta_set MTU "$new"
   exec 9>&-
   ip link set dev "$IFACE" mtu "$new" 2>/dev/null && ok "Applied live (no restart)."
-  if [[ "$(meta_get ROLE)" == "foreign" ]]; then # keep the stored token in sync
+  if [[ "$(meta_get ROLE)" == "foreign" ]]; then
     decode_token "$(meta_get TOKEN)"
     MTU=$new; PORTS=$(meta_get PORTS); PSK=$(meta_get PSK)
     ROT_OFFSET=$(meta_get ROT_OFFSET); ROT_OFFSET=${ROT_OFFSET:-0}
@@ -3438,7 +1096,6 @@ set_mtu() {
 }
 
 # ---------- UFW (foreign) ----------
-# Opens the single port, or ALL pool ports when rotation is enabled.
 ufw_open() {
   UFW_PORTS=""
   command -v ufw >/dev/null 2>&1 || return 0
@@ -3475,9 +1132,8 @@ LOCK="/run/awg-rotate-${IFACE}.lock"
 LAST="/run/awg-rotate-${IFACE}.last"
 EOF
     cat <<'EOF'
-# Pings the foreign side through the tunnel; restarts the interface after
-# 3 consecutive failures.  Modes:  (default) loop forever | --once (cron)
-# Failures are ignored while a port rotation is running / just finished.
+# Pings the foreign side through the tunnel; restarts the interface (and awg-tcp if active)
+# after 3 consecutive failures. Modes: (default) loop forever | --once (cron)
 MAX_FAILS=3
 INTERVAL=20
 COOLDOWN=30
@@ -3500,10 +1156,11 @@ restart_tunnel() {
     set -a; . /etc/default/amneziawg 2>/dev/null || true; set +a
     if systemctl is-enabled --quiet "awg-quick@${IFACE}" 2>/dev/null; then
       systemctl restart "awg-quick@${IFACE}"
+      systemctl is-enabled --quiet "awg-tcp@${IFACE}" 2>/dev/null && systemctl restart "awg-tcp@${IFACE}"
     else
       awg-quick down "$IFACE" >/dev/null 2>&1 || true
       ip link del "$IFACE" >/dev/null 2>&1 || true
-      awg-quick up "$IFACE" 9>&-   # daemon (amneziawg-go) must not inherit the lock FD
+      awg-quick up "$IFACE" 9>&-
     fi
   ) 9>"$LOCK"
 }
@@ -3583,22 +1240,27 @@ LAST="/run/awg-rotate-${IFACE}.last"
 EOF
     declare -f rot_port
     cat <<'EOF'
-# Idempotent: computes today's port, and if the config differs, rewrites it and
-# restarts the tunnel. Safe against missed runs, reboots and downtime.
-# rot-v4
-# Modes: (default) loop every 5s | --once (cron / emergency) | --print
-
+# Idempotent: computes today's port and applies it for both UDP and Real TCP modes.
+# rot-v5
 meta_get() { sed -n "s/^$1=//p" "$META" 2>/dev/null | head -n1; }
 load_meta() {
   PORTS=$(meta_get PORTS); PSK=$(meta_get PSK); ROLE=$(meta_get ROLE)
   ROT_OFFSET=$(meta_get ROT_OFFSET); ROT_OFFSET=${ROT_OFFSET:-0}
+  TRANSPORT=$(meta_get TRANSPORT)
 }
 load_meta
-cur_port() { awk -F' *= *' '/^ListenPort/{print $2; exit}' "$CFG" 2>/dev/null; }
+cur_port() {
+  if [[ "$TRANSPORT" == "tcp" ]]; then
+    meta_get PORT
+  else
+    awk -F' *= *' '/^ListenPort/{print $2; exit}' "$CFG" 2>/dev/null
+  fi
+}
 
 if [[ "${1:-}" == "--print" ]]; then
   now=$(date -u +%s)
   left=$(( 86400 - ( (now - 9000) % 86400 ) ))
+  printf 'Transport      : %s\n' "${TRANSPORT:-udp}"
   printf 'Pool           : %s\n' "$PORTS"
   printf 'Emergency shift: %s\n' "$ROT_OFFSET"
   printf 'Port today     : %s\n' "$(rot_port 0)"
@@ -3608,27 +1270,26 @@ if [[ "${1:-}" == "--print" ]]; then
   exit 0
 fi
 
-stagger_delay() { # seconds after 06:00 Iran time at which THIS tunnel switches
+stagger_delay() {
   local idx pos; idx=$(meta_get IDX); idx=${idx:-0}
   if (( idx >= 100 )); then pos=$(( (idx - 100) % 8 + 1 )); else pos=$(( idx % 8 )); fi
   echo $(( pos * 120 ))
 }
 
 rotate_once() {
-  load_meta   # re-read: ROT_OFFSET can change at runtime (emergency switch)
+  load_meta
   [[ -n "$PORTS" && -n "$PSK" && -f "$CFG" ]] || return 0
   local new cur
   new=$(rot_port 0)
   [[ "$new" =~ ^[0-9]+$ ]] || return 0
   cur=$(cur_port)
-  # done only if the port matches AND the tunnel is really up
-  # (a failed restart must be retried on the next loop)
-  [[ "$new" == "$cur" ]] && ip link show "$IFACE" >/dev/null 2>&1 && return 0
 
-  # Spread the daily switch of parallel tunnels over time: main tunnel at 06:00,
-  # each extra tunnel 2 minutes after the previous one. Both servers use the same
-  # absolute schedule, so they stay in step. After a reboot / missed run (more than
-  # 16 minutes past 06:00) a tunnel is corrected immediately.
+  if [[ "$TRANSPORT" == "tcp" ]]; then
+    [[ "$new" == "$cur" ]] && systemctl is-active --quiet "awg-tcp@${IFACE}" && ip link show "$IFACE" >/dev/null 2>&1 && return 0
+  else
+    [[ "$new" == "$cur" ]] && ip link show "$IFACE" >/dev/null 2>&1 && return 0
+  fi
+
   if [[ "${1:-}" == "stagger" && "$new" != "$cur" ]]; then
     local since; since=$(( ( $(date -u +%s) - 9000 ) % 86400 ))
     (( since < $(stagger_delay) )) && return 0
@@ -3636,8 +1297,20 @@ rotate_once() {
 
   exec 9>"$LOCK"
   flock -w 120 9 || { exec 9>&-; return 1; }
-  # re-check under the lock: the watchdog/another run may have fixed it meanwhile
   load_meta; new=$(rot_port 0); cur=$(cur_port)
+
+  if [[ "$TRANSPORT" == "tcp" ]]; then
+    if [[ "$new" == "$cur" ]] && systemctl is-active --quiet "awg-tcp@${IFACE}" && ip link show "$IFACE" >/dev/null 2>&1; then
+      exec 9>&-; return 0
+    fi
+    logger -t awg-rotate "${IFACE} (tcp): port ${cur} -> ${new}"
+    sed -i -E "s/^PORT=.*/PORT=${new}/" "$META"
+    date +%s > "$LAST"
+    ip link show "$IFACE" >/dev/null 2>&1 || systemctl restart "awg-quick@${IFACE}" >/dev/null 2>&1
+    systemctl restart "awg-tcp@${IFACE}"
+    exec 9>&-; return 0
+  fi
+
   if [[ "$new" == "$cur" ]] && ip link show "$IFACE" >/dev/null 2>&1; then
     exec 9>&-; return 0
   fi
@@ -3654,8 +1327,6 @@ rotate_once() {
   sed -i -E "s/^PORT=.*/PORT=${new}/" "$META"
   date +%s > "$LAST"
 
-  # zero-downtime: change the listen port (and on Iran the endpoint) on the LIVE interface;
-  # a restart is only the fallback
   if [[ "$new" != "$cur" ]] && ip link show "$IFACE" >/dev/null 2>&1; then
     live=0
     if [[ "$ROLE" == "iran" ]]; then
@@ -3677,7 +1348,7 @@ rotate_once() {
   else
     awg-quick down "$IFACE" >/dev/null 2>&1 || true
     ip link del "$IFACE" >/dev/null 2>&1 || true
-    awg-quick up "$IFACE" 9>&-   # daemon (amneziawg-go) must not inherit the lock FD
+    awg-quick up "$IFACE" 9>&-
   fi
   ip link show "$IFACE" >/dev/null 2>&1 \
     && logger -t awg-rotate "${IFACE}: tunnel restarted on port ${new}" \
@@ -3738,14 +1409,13 @@ wait_handshake() {
     fi
     sleep 1
   done
-  warn "No handshake yet. Check provider firewall for UDP port ${AWG_PORT}."
+  warn "No handshake yet. Check provider firewall for UDP port ${AWG_PORT} (or switch to Real TCP via option 17)."
   return 1
 }
 
 # ---------- diagnostics ----------
 meta_get() { sed -n "s/^$1=//p" "$META" 2>/dev/null | head -n1; }
 
-# service state helper: systemd template -> active/inactive, cron -> "cron"
 svc_state() {
   if [[ -f "/etc/systemd/system/$1@.service" ]]; then
     systemctl is-active "$1@${IFACE}" 2>/dev/null
@@ -3757,7 +1427,7 @@ svc_state() {
 }
 
 diagnostics() {
-  local role peer_ip mode
+  local role peer_ip mode tr
   role=$(meta_get ROLE)
   if [[ -z "$role" && -f "$CFG" ]]; then
     grep -q "Address = ${IR_ADDR}" "$CFG" && role="iran" || role="foreign"
@@ -3778,6 +1448,8 @@ diagnostics() {
     mode="n/a (interface down)"
   fi
   echo "Mode           : ${mode}"
+  tr=$(meta_get TRANSPORT); tr=${tr:-udp}
+  echo "Transport      : ${tr}  (tcp-svc: $(systemctl is-active "awg-tcp@${IFACE}" 2>/dev/null || echo off))"
   echo "Conntrack      : $(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo ?) / $(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo ?)"
   echo "RPS (rx-0)     : $(rps_status)"
   echo "systemd active : $(systemctl is-active "awg-quick@${IFACE}" 2>/dev/null || echo n/a)"
@@ -3884,7 +1556,7 @@ validate_port_list() { # "20000:30000,8443"
       return 1
     fi
   done
-  (( w <= 15 ))   # iptables multiport limit (a range counts twice)
+  (( w <= 15 ))
 }
 
 ask_forward_mode() {
@@ -3908,14 +1580,12 @@ ask_forward_mode() {
 }
 
 # Change FWD_MODE / FWD_PORTS / KEEP_TCP_PORTS of an existing Iran tunnel.
-# The config file is patched AND the iptables chain is replaced atomically
-# (iptables-restore --noflush), so the tunnel is NOT restarted.
 edit_forwarding() {
   pick_existing_iface
   [[ "$(meta_get ROLE)" == "iran" ]] || die "${IFACE} is not an Iran-side tunnel (forwarding exists only on the Iran server)."
   [[ -f "$CFG" ]] || die "No config at ${CFG}."
 
-  local kp specs pool
+  local kp specs pool fip
   KEEP_TCP_PORTS=$(meta_get KEEP_TCP_PORTS); KEEP_TCP_PORTS=${KEEP_TCP_PORTS:-22,80,443,10052}
   FWD_MODE=$(meta_get FWD_MODE);             FWD_MODE=${FWD_MODE:-all}
   FWD_PORTS=$(meta_get FWD_PORTS)
@@ -3933,7 +1603,6 @@ edit_forwarding() {
   specs=$(mktemp)
   iran_rule_specs | sed 's/^/PostUp = iptables -t nat /' > "$specs"
 
-  # do not race with the rotation service while rewriting the config
   exec 9>"$LOCK"
   flock -w 60 9 || { rm -f "$specs"; die "A port rotation is in progress, try again in a minute."; }
 
@@ -3951,7 +1620,6 @@ edit_forwarding() {
     { print }
   ' "$CFG" > "${CFG}.new"
 
-  # sanity: the new file must still hold the DNAT rules, else keep the old one
   if ! grep -q -- '-j DNAT' "${CFG}.new" || ! grep -q -- "--dports ${KEEP_TCP_PORTS} -j RETURN" "${CFG}.new"; then
     rm -f "${CFG}.new" "$specs"; exec 9>&-
     die "Could not patch ${CFG} safely (unexpected layout). Nothing was changed."
@@ -3964,12 +1632,13 @@ edit_forwarding() {
   rm -f "$specs"
   ok "Config and metadata updated."
 
-  # live apply (atomic chain replacement, no tunnel restart)
   if iptables -t nat -L "$DNAT_CHAIN" -n >/dev/null 2>&1; then
     pool=$(meta_get PORTS); pool=${pool:-$(meta_get PORT)}
+    fip=$(meta_get FOREIGN_IP)
     if {
          echo "*nat"
          echo "-F ${DNAT_CHAIN}"
+         [[ -n "$fip" ]] && echo "-A ${DNAT_CHAIN} -s ${fip}/32 -j RETURN"
          echo "-A ${DNAT_CHAIN} -p udp -m multiport --dports ${pool} -j RETURN"
          iran_rule_specs
          echo "COMMIT"
@@ -3997,7 +1666,7 @@ human_bytes() {
   }'
 }
 
-fmt_age() { # seconds -> "12s ago", "3m05s ago", "2h10m ago", "1d03h ago"
+fmt_age() {
   local s=$1
   if   (( s < 60 ));    then printf '%ds ago' "$s"
   elif (( s < 3600 ));  then printf '%dm%02ds ago' $((s / 60)) $((s % 60))
@@ -4013,17 +1682,21 @@ overview() {
   (( ${#l[@]} > 0 )) || die "No tunnel is configured on this server yet."
   now=$(date +%s)
 
-  printf '%s%-8s %-14s %-8s %-12s %-6s %-6s %-14s %-22s %s%s\n' "$BOLD" \
+  printf '%s%-8s %-14s %-8s %-12s %-8s %-6s %-14s %-22s %s%s\n' "$BOLD" \
     IFACE LABEL ROLE SUBNET PORT STATE HANDSHAKE "RX / TX" PING "$RESET"
-  printf '%s\n' "----------------------------------------------------------------------------------------------------"
+  printf '%s\n' "------------------------------------------------------------------------------------------------------"
 
   for x in "${l[@]}"; do
     m="${CFG_DIR}/${x}.meta"
     role=$(meta_of "$m" ROLE); idx=$(meta_of "$m" IDX); idx=${idx:-0}
     label=$(meta_of "$m" LABEL); label=${label:--}
     peer=$(meta_of "$m" PEER_ADDR)
-    port=$(awg show "$x" listen-port 2>/dev/null)
-    [[ -n "$port" ]] || port=$(awk -F' *= *' '/^ListenPort/{print $2; exit}' "${CFG_DIR}/${x}.conf" 2>/dev/null)
+    if [[ "$(meta_of "$m" TRANSPORT)" == "tcp" ]]; then
+      port="T:$(meta_of "$m" PORT)"
+    else
+      port=$(awg show "$x" listen-port 2>/dev/null)
+      [[ -n "$port" ]] || port=$(awk -F' *= *' '/^ListenPort/{print $2; exit}' "${CFG_DIR}/${x}.conf" 2>/dev/null)
+    fi
     port=${port:--}
 
     if ip link show "$x" >/dev/null 2>&1; then
@@ -4056,12 +1729,12 @@ overview() {
       pg="-"
     fi
 
-    printf '%-8s %-14s %-8s %-12s %-6s %s %s %s %s\n' \
+    printf '%-8s %-14s %-8s %-12s %-8s %s %s %s %s\n' \
       "$x" "$label" "${role:-?}" "10.0.${idx}.0/30" "$port" "$st" "$hs" "$traffic" "$pg"
   done
 
   echo
-  echo "${#l[@]} tunnel(s).  PING = 1 packet (timeout 2s) through the tunnel to the peer; handshake older than 4 min is yellow."
+  echo "${#l[@]} tunnel(s).  T:port = Real TCP mode.  PING = 1 packet (2s timeout); handshake >4m is yellow."
 }
 
 emergency_switch() {
@@ -4105,16 +1778,12 @@ show_info() {
 # ---------- Iran peer + Quick-Add (foreign) ----------
 valid_wg_key() { [[ "${1:-}" =~ ^[A-Za-z0-9+/]{43}=$ ]]; }
 
-# Adds/replaces the Iran peer of the CURRENT tunnel ($IFACE, $IR_PUB must be set).
-# Zero-downtime (awg syncconf); falls back to a full restart. Used by option 3
-# and by Quick-Add.
 apply_iran_peer() {
   local psk
   psk=$(sed -n 's/^PSK=//p' "$META" 2>/dev/null | head -n1)
   [[ -n "$psk" ]] || psk=$(awk '/^PresharedKey/{print $3; exit}' "$CFG")
   [[ -n "$psk" ]] || die "Could not recover PresharedKey."
 
-  # do not race with the rotation service while rewriting the config
   exec 9>"$LOCK"
   flock -w 60 9 || die "A port rotation is in progress, try again in a minute."
   awk '/^\[Peer\]/{exit} {print}' "$CFG" > "${CFG}.new"
@@ -4131,7 +1800,6 @@ EOF
 
   set -a; . /etc/default/amneziawg 2>/dev/null || true; set +a
   if ip link show "$IFACE" >/dev/null 2>&1; then
-    # Zero-downtime: only the peer list is synced, the interface stays up.
     if awg syncconf "$IFACE" <(awg-quick strip "$IFACE"); then
       ok "Iran peer applied live (no interface restart)."
     else
@@ -4145,7 +1813,7 @@ EOF
   fi
 }
 
-find_foreign_src() { # first foreign-side tunnel (template for Quick-Add)
+find_foreign_src() {
   local x
   for x in $(list_ifaces); do
     if [[ "$(meta_of "${CFG_DIR}/${x}.meta" ROLE)" == "foreign" ]]; then echo "$x"; return 0; fi
@@ -4153,7 +1821,7 @@ find_foreign_src() { # first foreign-side tunnel (template for Quick-Add)
   return 1
 }
 
-next_free_idx() { # lowest tunnel number whose name AND subnet are free
+next_free_idx() {
   local n
   for (( n = 0; n <= 255; n++ )); do
     [[ -e "${CFG_DIR}/awg${n}.conf" || -e "${CFG_DIR}/awg${n}.meta" || -e "/sys/class/net/awg${n}" ]] && continue
@@ -4171,7 +1839,6 @@ quick_add_iran() {
   info "Quick-Add: inheriting settings from ${src}."
   PAR_MAX_T=$(par_auto_max)
 
-  # --- inherited settings ---
   FOREIGN_IP=$(meta_of "$srcm" TOKEN | base64 -d 2>/dev/null | cut -d'|' -f2)
   [[ "$FOREIGN_IP" =~ ^[A-Za-z0-9.:-]+$ ]] || FOREIGN_IP=$(pub_ip)
   if [[ -z "$FOREIGN_IP" ]]; then
@@ -4185,16 +1852,13 @@ quick_add_iran() {
   elif (( s4src < 10 )); then S4_MODE=low
   else S4_MODE=normal; fi
 
-  # --- next free interface / subnet ---
   n=$(next_free_idx) || die "No free tunnel number left (0-255)."
   set_iface "awg${n}"
   assign_subnet "$n"
   nic=$(main_iface); [[ -n "$nic" ]] || die "Cannot detect default network interface."
 
-  # --- the only question ---
   ask_label
 
-  # --- keys, rotation pool (no overlap with other tunnels), obfuscation ---
   PRIV=$(awg genkey); FR_PUB=$(echo "$PRIV" | awg pubkey); PSK=$(awg genpsk)
   ROT_OFFSET=0
   gen_ports
@@ -4223,7 +1887,6 @@ quick_add_iran() {
   echo "${CYAN}$(encode_token)${RESET}"
   echo
 
-  # --- register the Iran key right here (this script stays open) ---
   while :; do
     read -rp "Paste the IRAN public key here when ready (or press Enter to add it later via option 3): " IR_PUB
     IR_PUB=${IR_PUB// /}
@@ -4254,8 +1917,6 @@ install_vnstat() {
   vnstat_ok && ok "vnstat is ready (service enabled)."
 }
 
-# Registers interfaces in the vnstat database. Safe to call repeatedly; the
-# daemon is only restarted when something new was actually added.
 vnstat_register() { # IFACE...
   vnstat_ok || return 0
   local i added=0
@@ -4276,7 +1937,7 @@ traffic_row() { # DISPLAY_NAME COLOR IFACE
   if (( ${#f[@]} >= 11 )) && is_num "${f[3]:-}" && is_num "${f[4]:-}" && is_num "${f[5]:-}" && is_num "${f[10]:-}"; then
     printf '  %s%s%s  %10s / %10s = %10s  %12s\n' "$col" "$cell" "$RESET" \
       "$(human_bytes "${f[3]}")" "$(human_bytes "${f[4]}")" "$(human_bytes "${f[5]}")" "$(human_bytes "${f[10]}")"
-  elif (( ${#f[@]} >= 11 )); then   # older vnstat without byte mode: show its own units
+  elif (( ${#f[@]} >= 11 )); then
     printf '  %s%s%s  %10s / %10s = %10s  %12s\n' "$col" "$cell" "$RESET" "${f[3]}" "${f[4]}" "${f[5]}" "${f[10]}"
   else
     printf '  %s%s%s  %s%-36s%s  %s%12s%s\n' "$col" "$cell" "$RESET" "$GRAY" "collecting..." "$RESET" "$GRAY" "-" "$RESET"
@@ -4292,9 +1953,6 @@ traffic_stats() {
   fi
   nic=$(main_iface)
   vnstat_register "$nic" $(list_ifaces)
-  if [[ -r /etc/netplas-hybrid/settings.json && -d /sys/class/net/nptcp0 ]]; then
-    vnstat_register nptcp0
-  fi
 
   menu_section "Traffic Summary (vnstat)" "$w"
   printf '  %s%-26s  %-36s  %12s%s\n' "$BOLD" "INTERFACE" "TODAY (RX / TX = TOTAL)" "THIS MONTH" "$RESET"
@@ -4304,9 +1962,6 @@ traffic_stats() {
     label=$(meta_of "${CFG_DIR}/${x}.meta" LABEL)
     traffic_row "${x}${label:+ (${label})}" "$CYAN" "$x"
   done
-  if [[ -r /etc/netplas-hybrid/settings.json ]]; then
-    traffic_row "nptcp0 (TCP standby)" "$GREEN" nptcp0
-  fi
   echo
   echo "  ${GRAY}Days/months follow this server's clock (TZ $(date +%Z)) - keep that in mind when comparing with the datacenter graph.${RESET}"
   echo
@@ -4336,7 +1991,7 @@ detect_roles() {
   done
 }
 
-hline() { # N -> N thin-rule characters
+hline() {
   local i out=""
   for (( i = 0; i < $1; i++ )); do out+="$HL"; done
   printf '%s' "$out"
@@ -4365,14 +2020,14 @@ status_bar() {
   echo "  ${GRAY}$(hline "$MENU_W")${RESET}"
 }
 
-menu_section() { # TITLE [WIDTH]  ->  "── Title ─────────"
+menu_section() {
   local t=$1 w=${2:-$MENU_W}
   echo
   printf '  %s%s%s %s%s%s %s%s%s\n' "$GRAY" "$(hline 2)" "$RESET" "${BOLD}${YELLOW}" "$t" "$RESET" \
     "$GRAY" "$(hline $(( w - ${#t} - 4 )))" "$RESET"
 }
 
-menu_item() { # NUMBER LABEL [HINT] [danger]   (numbers are FIXED, see the case below)
+menu_item() {
   if [[ "${4:-}" == "danger" ]]; then
     printf '  %s%-4s%s %s%-40s%s' "$CYAN" "[$1]" "$RESET" "$RED" "$2" "$RESET"
   else
@@ -4382,7 +2037,6 @@ menu_item() { # NUMBER LABEL [HINT] [danger]   (numbers are FIXED, see the case 
   echo
 }
 
-# Static menu: every option always shows with the same number, whatever the role.
 build_menu() {
   menu_section "Setup"
   menu_item 1  "IRAN server"                              "run AFTER the foreign server"
@@ -4400,12 +2054,11 @@ build_menu() {
   menu_item 6  "Emergency port switch"                    "run on BOTH servers"
   menu_item 9  "IRAN: edit forwarded / KEEP ports"
   menu_item 10 "Enable / disable RPS (both servers)"
-  menu_item 13 "Change S4 padding"                      "run on BOTH servers"
+  menu_item 13 "Change S4 padding"                        "run on BOTH servers"
   menu_item 14 "IRAN: multi-tunnel load balance"
-  menu_item 15 "Change tunnel MTU"                      "run on BOTH servers"
-  menu_item 16 "Parallel tunnels (auto-add on CPU load)" "run on BOTH servers"
-  menu_item 17 "Hybrid TCP standby / failover"            "optional, start on IRAN"
-  menu_item 18 "Telegram operator / Iran reports"       "pair, ON / OFF, status"
+  menu_item 15 "Change tunnel MTU"                        "run on BOTH servers"
+  menu_item 16 "Parallel tunnels (auto-add on CPU load)"  "run on BOTH servers"
+  menu_item 17 "Switch transport: UDP <-> Real TCP"       "run on BOTH servers"
   menu_item 5  "Uninstall & clean up" "" danger
 
   echo
@@ -4413,8 +2066,6 @@ build_menu() {
 }
 
 # ---------- NOTRACK for the tunnel's outer UDP ports ----------
-# The encrypted UDP flow of every tunnel port must not go through conntrack:
-# that lookup/insert per packet is what pins one CPU core at 100%.
 notrack_lines() { # POOL(comma list) -> PostUp/PostDown lines
   local P=$1
   cat <<EOT
@@ -4427,7 +2078,6 @@ PostDown = iptables -D INPUT -p udp -m multiport --dports ${P} -j ACCEPT 2>/dev/
 EOT
 }
 
-# Patches already-installed tunnels (config + live rules, no restart). Idempotent.
 ensure_notrack() {
   local x
   for x in $(list_ifaces); do
@@ -4455,11 +2105,6 @@ ensure_notrack() {
 }
 
 # ---------- AUTO PARALLEL TUNNELS (v4.10) ----------
-# Every extra tunnel is DERIVED from the main tunnel's PSK (keys, obfuscation
-# profile, port pool), so both servers compute identical settings on their own:
-# nothing has to be copied between servers.  The foreign server pre-stages all
-# extra tunnels (idle); the Iran server creates them one by one - at once and/or
-# automatically when a single CPU core is saturated - and load-balances them.
 PAR_CONF="${CFG_DIR}/parallel.conf"
 PAR_MAIN="/usr/local/bin/netplas.sh"
 AS_BIN="/usr/local/bin/awg-autoscale.sh"
@@ -4467,7 +2112,7 @@ AS_UNIT="/etc/systemd/system/awg-autoscale.service"
 NIGHT_BIN="/usr/local/bin/awg-night.sh"
 NIGHT_UNIT="/etc/systemd/system/awg-night.service"
 
-par_auto_max() { # extra tunnels allowed = CPU cores - 1, between 1 and 7
+par_auto_max() {
   local c m; c=$(nproc --all 2>/dev/null || nproc); m=$((c - 1))
   (( m < 1 )) && m=1; (( m > 7 )) && m=7
   echo "$m"
@@ -4475,12 +2120,12 @@ par_auto_max() { # extra tunnels allowed = CPU cores - 1, between 1 and 7
 
 par_hash() { printf '%s' "$1" | sha256sum | cut -c1-64; }
 
-par_num() { # SEED MIN MAX -> deterministic integer
+par_num() {
   local h; h=$(par_hash "$1")
   echo $(( $2 + (0x${h:0:12} % ($3 - $2 + 1)) ))
 }
 
-par_b64() { # SEED -> deterministic 32-byte key in base64
+par_b64() {
   local h; h=$(par_hash "$1")
   if command -v perl >/dev/null 2>&1; then
     perl -e 'print pack("H*", $ARGV[0])' "$h" | base64 -w0
@@ -4489,7 +2134,7 @@ par_b64() { # SEED -> deterministic 32-byte key in base64
   fi
 }
 
-par_load() { # reads parallel.conf + main tunnel data into P_* ; 1 = not usable
+par_load() {
   [[ -r "$PAR_CONF" ]] || return 1
   . "$PAR_CONF"
   PAR_MMETA="${CFG_DIR}/${PAR_MASTER:-awg0}.meta"
@@ -4505,9 +2150,9 @@ par_load() { # reads parallel.conf + main tunnel data into P_* ; 1 = not usable
   [[ -n "$P_PSK" && -n "$P_ROLE" ]]
 }
 
-par_cidx() { echo $(( 100 + P_IDX * 8 + $1 - 1 )); } # child K (1-7) -> tunnel number
+par_cidx() { echo $(( 100 + P_IDX * 8 + $1 - 1 )); }
 
-par_pool() { # K -> PORTS (10 unique ports, never overlapping the main pool or earlier children)
+par_pool() {
   local fam=",${P_MPORTS}," j c p
   local -a arr
   for (( j = 1; j <= $1; j++ )); do
@@ -4521,7 +2166,7 @@ par_pool() { # K -> PORTS (10 unique ports, never overlapping the main pool or e
   done
 }
 
-par_profile() { # SEED -> JC.. H4 (same S3/S4 usage as the main tunnel)
+par_profile() {
   local s=$1
   JC=$(par_num "jc:$s" 3 8)
   JMIN=$(par_num "jmin:$s" 40 90)
@@ -4544,7 +2189,6 @@ par_profile() { # SEED -> JC.. H4 (same S3/S4 usage as the main tunnel)
   while [[ "$H4" == "$H1" || "$H4" == "$H2" || "$H4" == "$H3" ]]; do H4=$((H4 + 1)); done
 }
 
-# Creates extra tunnel K (1-7) on THIS server. Run it inside a subshell: ( par_make_child K )
 par_make_child() {
   local k=$1 cidx seed nic frpriv irpriv
   cidx=$(par_cidx "$k")
@@ -4567,7 +2211,8 @@ par_make_child() {
   LABEL="par${k}"
 
   if [[ "$P_ROLE" == "iran" ]]; then
-    FOREIGN_IP=$(sed -n 's/^Endpoint = \(.*\):[0-9]*$/\1/p' "${CFG_DIR}/${PAR_MASTER}.conf" | head -n1)
+    FOREIGN_IP=$(meta_of "$PAR_MMETA" FOREIGN_IP)
+    [[ -n "$FOREIGN_IP" ]] || FOREIGN_IP=$(sed -n 's/^Endpoint = \(.*\):[0-9]*$/\1/p' "${CFG_DIR}/${PAR_MASTER}.conf" | head -n1)
     KEEP_TCP_PORTS=$(meta_of "$PAR_MMETA" KEEP_TCP_PORTS)
     FWD_MODE=$(meta_of "$PAR_MMETA" FWD_MODE); FWD_MODE=${FWD_MODE:-all}
     FWD_PORTS=$(meta_of "$PAR_MMETA" FWD_PORTS)
@@ -4600,11 +2245,13 @@ par_make_child() {
     vnstat_register "$nic" "$IFACE"
     install_rotation
   fi
+  if [[ "$(meta_of "$PAR_MMETA" TRANSPORT)" == "tcp" ]]; then
+    ( tcp_enable_one "$IFACE" "$(meta_of "$PAR_MMETA" TCP_STREAMS)" ) || warn "TCP transport failed for ${IFACE}."
+  fi
   ok "Parallel tunnel ${IFACE} (10.0.${IDX}.0/30) is up."
 }
 
-# Non-interactive load balancer setup (merges with an existing LB_IFACES list).
-lb_apply() { # "awg0 awg100 ..."
+lb_apply() {
   local pick=$1 x first=0 LB_IFACES=""
   [[ -d /run/systemd/system ]] || { warn "Load balancing needs systemd."; return 1; }
   if [[ -f "$LB_CONF" ]]; then
@@ -4648,7 +2295,7 @@ EOF
   fi
 }
 
-par_lb_update() { # Iran: balance the main tunnel + every existing extra tunnel
+par_lb_update() {
   local ifs="$PAR_MASTER" k
   for (( k = 1; k <= PAR_MAX; k++ )); do
     [[ -f "${CFG_DIR}/awg$(par_cidx "$k").meta" ]] && ifs+=" awg$(par_cidx "$k")"
@@ -4657,16 +2304,16 @@ par_lb_update() { # Iran: balance the main tunnel + every existing extra tunnel
   lb_apply "$ifs"
 }
 
-par_show_ports() { # foreign: the provider firewall must allow every pool port
+par_show_ports() {
   local k all="" p
   for (( k = 1; k <= PAR_MAX; k++ )); do
     p=$(meta_of "${CFG_DIR}/awg$(par_cidx "$k").meta" PORTS)
     [[ -n "$p" ]] && all+="${all:+,}${p}"
   done
-  [[ -n "$all" ]] && warn "Open ALL these UDP ports in your PROVIDER's firewall/security group too (parallel tunnels): ${all}"
+  [[ -n "$all" ]] && warn "Open ALL these UDP/TCP ports in your PROVIDER's firewall/security group too (parallel tunnels): ${all}"
 }
 
-par_ensure() { # foreign: stage all extra tunnels | Iran: create the initial ones
+par_ensure() {
   local k n
   par_load || die "Parallel tunnel settings or the main tunnel are missing."
   if [[ "$P_ROLE" == "foreign" ]]; then n=${PAR_MAX}; else n=${PAR_INIT:-0}; fi
@@ -4677,7 +2324,6 @@ par_ensure() { # foreign: stage all extra tunnels | Iran: create the initial one
   if [[ "$P_ROLE" == "foreign" ]]; then par_show_ports; else par_lb_update; fi
 }
 
-# Iran: called by the autoscale service when a core is saturated.
 par_cli_add() {
   local k cidx
   par_load || exit 1
@@ -4699,7 +2345,7 @@ par_cli_add() {
   exit 0
 }
 
-par_install_self() { # the autoscale service re-runs this script: keep a copy
+par_install_self() {
   local src="${BASH_SOURCE[0]:-$0}"
   if [[ -f "$src" ]]; then
     [[ "$(readlink -f "$src")" == "$PAR_MAIN" ]] || install -m 755 "$src" "$PAR_MAIN"
@@ -4722,9 +2368,6 @@ par_install_autoscale() {
   par_install_self || return 0
   cat > "$AS_BIN" <<'AS_EOF'
 #!/usr/bin/env bash
-# Watches every CPU core. When one core spends >= PAR_THR % of its time in
-# kernel/softirq work (packet processing) for 30 s, one more parallel tunnel
-# is created and added to the load balancer.
 CONF=/etc/amnezia/amneziawg/parallel.conf
 MAIN=/usr/local/bin/netplas.sh
 sample() { awk '/^cpu[0-9]+ /{t=$2+$3+$4+$5+$6+$7+$8+$9; k=$4+$7+$8; print $1, t, k}' /proc/stat; }
@@ -4761,11 +2404,11 @@ EOF
   systemctl enable --now awg-autoscale >/dev/null 2>&1 && ok "Auto-scaling is active (a core >= ${PAR_THR}% for 30s -> +1 tunnel)."
 }
 
-par_conf_set() { # KEY VALUE
+par_conf_set() {
   if grep -q "^$1=" "$PAR_CONF" 2>/dev/null; then sed -i -E "s|^$1=.*|$1=$2|" "$PAR_CONF"; else echo "$1=$2" >> "$PAR_CONF"; fi
 }
 
-par_in_night() { # true while the nightly pause of parallel tunnels is active (Iran time = UTC+3:30)
+par_in_night() {
   local h st en
   [[ "${PAR_NIGHT:-on}" == "off" ]] && return 1
   st=${PAR_NIGHT_START:-1}; en=${PAR_NIGHT_END:-7}
@@ -4773,13 +2416,11 @@ par_in_night() { # true while the nightly pause of parallel tunnels is active (I
   if (( st < en )); then (( h >= st && h < en )); else (( h >= st || h < en )); fi
 }
 
-# Parallel tunnels (idx >= 100) are switched OFF during the night window and
-# switched ON again afterwards; runs on BOTH servers with the same schedule.
 par_install_night() {
   [[ -d /run/systemd/system ]] || return 0
   cat > "$NIGHT_BIN" <<'NT_EOF'
 #!/usr/bin/env bash
-# awg-night v1
+# awg-night v2
 CFG_DIR=/etc/amnezia/amneziawg
 CONF=$CFG_DIR/parallel.conf
 RUN=/run/awg-night; mkdir -p "$RUN"
@@ -4801,7 +2442,7 @@ while [[ -r "$CONF" ]]; do
     [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 100 )) || continue
     if (( night )); then
       if ip link show "$x" >/dev/null 2>&1 || [[ ! -e "$RUN/$x" ]]; then
-        systemctl stop "awg-watchdog@$x" "awg-rotate@$x" >/dev/null 2>&1
+        systemctl stop "awg-watchdog@$x" "awg-rotate@$x" "awg-tcp@$x" >/dev/null 2>&1
         systemctl stop "awg-quick@$x" >/dev/null 2>&1
         if ip link show "$x" >/dev/null 2>&1; then
           awg-quick down "$x" >/dev/null 2>&1 || ip link del "$x" >/dev/null 2>&1
@@ -4812,6 +2453,7 @@ while [[ -r "$CONF" ]]; do
     elif [[ -e "$RUN/$x" ]]; then
       systemctl start "awg-quick@$x" >/dev/null 2>&1
       systemctl start "awg-rotate@$x" >/dev/null 2>&1
+      systemctl is-enabled --quiet "awg-tcp@$x" 2>/dev/null && systemctl start "awg-tcp@$x" >/dev/null 2>&1
       systemctl start "awg-watchdog@$x" >/dev/null 2>&1
       rm -f "$RUN/$x"
       logger -t awg-night "${x}: resumed"
@@ -4839,12 +2481,13 @@ EOF
   systemctl restart awg-night >/dev/null 2>&1 && ok "Night pause active: parallel tunnels sleep ${PAR_NIGHT_START:-1}:00-${PAR_NIGHT_END:-7}:00 Iran time (both servers)."
 }
 
-par_night_wake() { # bring back tunnels that the night pause stopped
+par_night_wake() {
   local m x
   for m in /run/awg-night/*; do
     [[ -e "$m" ]] || continue
     x=$(basename "$m")
     systemctl start "awg-quick@$x" "awg-rotate@$x" "awg-watchdog@$x" >/dev/null 2>&1 || true
+    systemctl is-enabled --quiet "awg-tcp@$x" 2>/dev/null && systemctl start "awg-tcp@$x" >/dev/null 2>&1 || true
     rm -f "$m"
   done
 }
@@ -4858,11 +2501,10 @@ par_disable() {
   systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
-par_enable() { # MASTER_IFACE ROLE
+par_enable() {
   local master=$1 role=$2 max init=0 thr=90
   if (( AUTO )); then
-    max=$(par_auto_max)   # CPU cores - 1 (1..7)
-    # both servers must agree: the foreign server's value travels inside the token
+    max=$(par_auto_max)
     if is_num "${PAR_MAX_T:-}" && (( PAR_MAX_T >= 1 )); then
       if [[ "$role" == "foreign" ]] || (( PAR_MAX_T < max )); then max=$PAR_MAX_T; fi
     fi
@@ -4895,8 +2537,8 @@ par_enable() { # MASTER_IFACE ROLE
   fi
 }
 
-par_install_prompt() { # ROLE  (called at the end of options 1 and 2)
-  local a AUTO=1   # everything below is chosen automatically (CPU based)
+par_install_prompt() {
+  local a AUTO=1
   [[ -r "$PAR_CONF" ]] && { info "Parallel tunnels are already configured (option 16)."; return 0; }
   is_num "${IDX:-x}" && (( IDX <= 19 )) || return 0
   echo
@@ -4950,7 +2592,6 @@ par_menu() {
   esac
 }
 
-# Re-installs the rotation service of every tunnel (picks up script fixes).
 rot_refresh_all() {
   local x
   for x in $(list_ifaces); do
@@ -4964,7 +2605,6 @@ rot_refresh_all() {
   done
 }
 
-# Removes ONE tunnel ($IFACE / $CFG / $META must be set by set_iface). Used by option 5.
 uninstall_tunnel() {
   local p UFW_LIST
   if [[ -r "$PAR_CONF" && "$IFACE" == "$(sed -n 's/^PAR_MASTER=//p' "$PAR_CONF")" ]]; then
@@ -4972,12 +2612,13 @@ uninstall_tunnel() {
   fi
   UFW_LIST=$(meta_get UFW_PORTS)
   if [[ -z "$UFW_LIST" && "$(meta_get UFW_OPENED)" == "1" ]]; then
-    UFW_LIST=$(meta_get PORT)   # config written by v4.3
+    UFW_LIST=$(meta_get PORT)
   fi
   if grep -qw "$IFACE" "$LB_CONF" 2>/dev/null; then
     lb_remove; warn "Load balancing removed; enable it again with option 14 if needed."
   fi
-  remove_rotation     # first, so it cannot re-create the interface
+  remove_rotation
+  tcp_cleanup_one "$IFACE"
   remove_watchdog
   systemctl disable --now "awg-quick@${IFACE}" >/dev/null 2>&1 || true
   awg-quick down "$IFACE" >/dev/null 2>&1 || true
@@ -4988,7 +2629,7 @@ uninstall_tunnel() {
   rm -rf "/etc/systemd/system/awg-quick@${IFACE}.service.d"
   systemctl daemon-reload >/dev/null 2>&1 || true
   rm -f "$CFG" "$META"
-  if ! ls "${CFG_DIR}"/*.meta >/dev/null 2>&1; then   # last tunnel gone -> shared files too
+  if ! ls "${CFG_DIR}"/*.meta >/dev/null 2>&1; then
     remove_rps
     rm -rf "$CFG_DIR" /etc/sysctl.d/99-awg.conf /etc/sysctl.d/99-awg-conntrack.conf \
        /etc/modules-load.d/amneziawg.conf /etc/modules-load.d/nf_conntrack.conf /etc/modprobe.d/awg-nf_conntrack.conf
@@ -4996,30 +2637,760 @@ uninstall_tunnel() {
   ok "Cleaned up ${IFACE}."
 }
 
+# ---------- REAL STATEFUL TCP TRANSPORT (v4.11 - Option 17) ----------
+# Native C multi-stream framed UDP-over-TCP bridge (BBR + TCP_NODELAY + TCP_USER_TIMEOUT).
+# Compiled locally with gcc: zero external downloads, NOT FakeTCP.
+TCP_BIN="/usr/local/bin/awg-tcp"
+TCP_VER="/usr/local/bin/.awg-tcp.ver"
+TCP_RUN="/usr/local/bin/awg-tcp-run.sh"
+TCP_UNIT="/etc/systemd/system/awg-tcp@.service"
+TCP_MTU=1320
+
+tcp_build_bin() {
+  if [[ -x "$TCP_BIN" && "$(cat "$TCP_VER" 2>/dev/null)" == "v1" ]]; then
+    return 0
+  fi
+  if ! command -v gcc >/dev/null 2>&1; then
+    info "Installing gcc to build the native TCP bridge..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq >/dev/null 2>&1 || true
+    apt-get install -y -qq gcc >/dev/null 2>&1 || die "gcc is required to compile awg-tcp."
+  fi
+  info "Compiling native Real-TCP bridge (${TCP_BIN})..."
+  local tmp; tmp=$(mktemp -d)
+  cat > "${tmp}/awg-tcp.c" <<'CEOF'
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_CONNS 16
+#define MAX_PKT   4096
+#define RBUF_CAP  (MAX_PKT * 2 + 64)
+#define WBUF_CAP  131072
+#define WBUF_HIGH 65536
+
+enum { ST_FREE = 0, ST_CONNECTING, ST_AUTH, ST_READY };
+
+typedef struct {
+    int fd, state;
+    uint32_t ev_mask;
+    uint64_t sid;
+    time_t start_ts, last_rx, last_tx, last_try;
+    uint8_t rbuf[RBUF_CAP];
+    size_t rlen;
+    uint8_t wbuf[WBUF_CAP];
+    size_t whead, wtail;
+} conn_t;
+
+static conn_t conns[MAX_CONNS];
+static int is_server = 0, n_streams = 1, udp_fd = -1, listen_fd = -1, has_peer = 0;
+static struct sockaddr_in udp_peer, remote_tcp;
+static uint8_t auth_key[16];
+static uint64_t my_sid = 0, active_sid = 0;
+static int rr_cursor = 0;
+static int listen_tag = 1, udp_tag = 2;
+
+static void set_nb(int fd) {
+    int f = fcntl(fd, F_GETFL, 0);
+    if (f >= 0) fcntl(fd, F_SETFL, f | O_NONBLOCK);
+}
+
+static void tune_tcp(int fd) {
+    int one = 1, idle = 15, intvl = 5, cnt = 3, buf = 1048576;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#ifdef TCP_USER_TIMEOUT
+    unsigned int ut = 15000;
+    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ut, sizeof(ut));
+#endif
+#ifdef TCP_NOTSENT_LOWAT
+    unsigned int lowat = 16384;
+    setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
+#endif
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
+}
+
+static int parse_addr(const char *s, struct sockaddr_in *out) {
+    const char *c = strrchr(s, ':');
+    if (!c) return -1;
+    size_t hlen = (size_t)(c - s);
+    if (hlen == 0 || hlen >= 255) return -1;
+    char host[256];
+    memcpy(host, s, hlen);
+    host[hlen] = '\0';
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, c + 1, &hints, &res) != 0 || !res) return -1;
+    memcpy(out, res->ai_addr, sizeof(*out));
+    freeaddrinfo(res);
+    return 0;
+}
+
+static int parse_hex16(const char *h, uint8_t out[16]) {
+    if (strlen(h) < 32) return -1;
+    for (int i = 0; i < 16; i++) {
+        unsigned int b = 0;
+        if (sscanf(h + i * 2, "%2x", &b) != 1) return -1;
+        out[i] = (uint8_t)b;
+    }
+    return 0;
+}
+
+static uint64_t rand_u64(void) {
+    uint64_t v = 0;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        if (read(fd, &v, sizeof(v)) != (ssize_t)sizeof(v)) v = 0;
+        close(fd);
+    }
+    if (!v) v = ((uint64_t)time(NULL) << 32) ^ (uint64_t)getpid() ^ 0x9e3779b97f4a7c15ULL;
+    return v ? v : 1;
+}
+
+static void ep_sync(int epfd, conn_t *c) {
+    if (c->fd < 0) return;
+    uint32_t want = EPOLLIN | EPOLLRDHUP;
+    if (c->state == ST_CONNECTING || c->wtail > c->whead) want |= EPOLLOUT;
+    if (want != c->ev_mask) {
+        struct epoll_event ev;
+        ev.events = want;
+        ev.data.ptr = c;
+        epoll_ctl(epfd, EPOLL_CTL_MOD, c->fd, &ev);
+        c->ev_mask = want;
+    }
+}
+
+static void close_conn(int epfd, conn_t *c, time_t now) {
+    if (c->fd >= 0) {
+        epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL);
+        close(c->fd);
+    }
+    c->fd = -1;
+    c->state = ST_FREE;
+    c->ev_mask = 0;
+    c->sid = 0;
+    c->rlen = c->whead = c->wtail = 0;
+    c->last_try = now;
+}
+
+static int flush_conn(int epfd, conn_t *c, time_t now) {
+    while (c->wtail > c->whead) {
+        ssize_t n = send(c->fd, c->wbuf + c->whead, c->wtail - c->whead, MSG_NOSIGNAL);
+        if (n > 0) {
+            c->whead += (size_t)n;
+            c->last_tx = now;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        } else {
+            close_conn(epfd, c, now);
+            return -1;
+        }
+    }
+    if (c->whead == c->wtail) c->whead = c->wtail = 0;
+    ep_sync(epfd, c);
+    return 0;
+}
+
+static int queue_raw(int epfd, conn_t *c, const uint8_t *buf, size_t len, time_t now) {
+    if (c->wtail - c->whead + len > WBUF_CAP) return -1;
+    if (c->wtail + len > WBUF_CAP) {
+        size_t rem = c->wtail - c->whead;
+        if (rem) memmove(c->wbuf, c->wbuf + c->whead, rem);
+        c->whead = 0;
+        c->wtail = rem;
+    }
+    memcpy(c->wbuf + c->wtail, buf, len);
+    c->wtail += len;
+    return flush_conn(epfd, c, now);
+}
+
+static int queue_frame(int epfd, conn_t *c, const uint8_t *pkt, uint16_t len, time_t now) {
+    if (len > 0 && (c->wtail - c->whead) >= WBUF_HIGH) return -1;
+    size_t need = 2 + (size_t)len;
+    if (c->wtail - c->whead + need > WBUF_CAP) return -1;
+    if (c->wtail + need > WBUF_CAP) {
+        size_t rem = c->wtail - c->whead;
+        if (rem) memmove(c->wbuf, c->wbuf + c->whead, rem);
+        c->whead = 0;
+        c->wtail = rem;
+    }
+    c->wbuf[c->wtail++] = (uint8_t)(len >> 8);
+    c->wbuf[c->wtail++] = (uint8_t)(len & 0xff);
+    if (len > 0) {
+        memcpy(c->wbuf + c->wtail, pkt, len);
+        c->wtail += len;
+    }
+    return flush_conn(epfd, c, now);
+}
+
+static void send_handshake(int epfd, conn_t *c, time_t now) {
+    uint8_t hs[24];
+    memcpy(hs, auth_key, 16);
+    memcpy(hs + 16, &my_sid, 8);
+    c->state = ST_READY;
+    c->last_rx = c->last_tx = now;
+    queue_raw(epfd, c, hs, 24, now);
+}
+
+static void start_client_conn(int epfd, conn_t *c, time_t now) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) { c->last_try = now; return; }
+    tune_tcp(fd);
+    int rc = connect(fd, (struct sockaddr *)&remote_tcp, sizeof(remote_tcp));
+    if (rc < 0 && errno != EINPROGRESS) {
+        close(fd);
+        c->last_try = now;
+        return;
+    }
+    c->fd = fd;
+    c->rlen = c->whead = c->wtail = 0;
+    c->start_ts = c->last_rx = c->last_tx = c->last_try = now;
+    struct epoll_event ev;
+    ev.data.ptr = c;
+    if (rc == 0) {
+        c->ev_mask = EPOLLIN | EPOLLRDHUP;
+        ev.events = c->ev_mask;
+        epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
+        send_handshake(epfd, c, now);
+    } else {
+        c->state = ST_CONNECTING;
+        c->ev_mask = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+        ev.events = c->ev_mask;
+        epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
+    }
+}
+
+static void accept_clients(int epfd, time_t now) {
+    for (;;) {
+        int fd = accept(listen_fd, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        set_nb(fd);
+        tune_tcp(fd);
+        conn_t *slot = NULL;
+        for (int i = 0; i < MAX_CONNS; i++) {
+            if (conns[i].state == ST_FREE) { slot = &conns[i]; break; }
+        }
+        if (!slot) {
+            int pick = 0;
+            for (int i = 0; i < MAX_CONNS; i++) {
+                if (conns[i].state == ST_AUTH) { pick = i; break; }
+                if (conns[i].last_rx < conns[pick].last_rx) pick = i;
+            }
+            close_conn(epfd, &conns[pick], now);
+            slot = &conns[pick];
+        }
+        slot->fd = fd;
+        slot->state = ST_AUTH;
+        slot->ev_mask = EPOLLIN | EPOLLRDHUP;
+        slot->start_ts = slot->last_rx = slot->last_tx = now;
+        slot->rlen = slot->whead = slot->wtail = 0;
+        struct epoll_event ev;
+        ev.events = slot->ev_mask;
+        ev.data.ptr = slot;
+        epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
+    }
+}
+
+static void read_conn(int epfd, conn_t *c, time_t now) {
+    for (;;) {
+        if (c->rlen >= RBUF_CAP) { close_conn(epfd, c, now); return; }
+        ssize_t n = recv(c->fd, c->rbuf + c->rlen, RBUF_CAP - c->rlen, 0);
+        if (n == 0) { close_conn(epfd, c, now); return; }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            close_conn(epfd, c, now);
+            return;
+        }
+        c->rlen += (size_t)n;
+        c->last_rx = now;
+        for (;;) {
+            if (c->state == ST_AUTH) {
+                if (c->rlen < 24) break;
+                if (memcmp(c->rbuf, auth_key, 16) != 0) {
+                    close_conn(epfd, c, now);
+                    return;
+                }
+                uint64_t sid = 0;
+                memcpy(&sid, c->rbuf + 16, 8);
+                if (active_sid != 0 && sid != active_sid) {
+                    for (int i = 0; i < MAX_CONNS; i++) {
+                        if (&conns[i] != c && conns[i].fd >= 0 && conns[i].state == ST_READY)
+                            close_conn(epfd, &conns[i], now);
+                    }
+                }
+                active_sid = sid;
+                c->sid = sid;
+                c->state = ST_READY;
+                c->rlen -= 24;
+                if (c->rlen) memmove(c->rbuf, c->rbuf + 24, c->rlen);
+            } else if (c->state == ST_READY) {
+                if (c->rlen < 2) break;
+                uint16_t flen = (uint16_t)(((uint16_t)c->rbuf[0] << 8) | c->rbuf[1]);
+                if (flen > MAX_PKT) { close_conn(epfd, c, now); return; }
+                if (c->rlen < (size_t)(2 + flen)) break;
+                if (flen > 0 && has_peer) {
+                    (void)sendto(udp_fd, c->rbuf + 2, flen, 0,
+                                 (struct sockaddr *)&udp_peer, sizeof(udp_peer));
+                }
+                c->rlen -= (size_t)(2 + flen);
+                if (c->rlen) memmove(c->rbuf, c->rbuf + 2 + flen, c->rlen);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+static void handle_udp(int epfd, time_t now) {
+    uint8_t pkt[MAX_PKT];
+    for (;;) {
+        struct sockaddr_in from;
+        socklen_t flen = sizeof(from);
+        ssize_t n = recvfrom(udp_fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&from, &flen);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) continue;
+        if (!is_server) {
+            udp_peer = from;
+            has_peer = 1;
+        }
+        int limit = is_server ? MAX_CONNS : n_streams;
+        for (int k = 0; k < limit; k++) {
+            int idx = (rr_cursor + k) % limit;
+            conn_t *c = &conns[idx];
+            if (c->fd >= 0 && c->state == ST_READY && (c->wtail - c->whead) < WBUF_HIGH) {
+                if (queue_frame(epfd, c, pkt, (uint16_t)n, now) == 0) {
+                    rr_cursor = (idx + 1) % limit;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    const char *l_str = NULL, *r_str = NULL, *k_str = NULL;
+    int peer_port = 0, opt;
+    while ((opt = getopt(argc, argv, "scl:r:k:n:p:")) != -1) {
+        switch (opt) {
+            case 's': is_server = 1; break;
+            case 'c': is_server = 0; break;
+            case 'l': l_str = optarg; break;
+            case 'r': r_str = optarg; break;
+            case 'k': k_str = optarg; break;
+            case 'n': n_streams = atoi(optarg); break;
+            case 'p': peer_port = atoi(optarg); break;
+            default: return 1;
+        }
+    }
+    if (!l_str || !r_str || !k_str || parse_hex16(k_str, auth_key) != 0) {
+        fprintf(stderr, "usage: awg-tcp -s|-c -l HOST:PORT -r HOST:PORT -k HEX32 [-n 1..8] [-p PORT]\n");
+        return 1;
+    }
+    if (n_streams < 1) n_streams = 1;
+    if (n_streams > 8) n_streams = 8;
+
+    signal(SIGPIPE, SIG_IGN);
+    for (int i = 0; i < MAX_CONNS; i++) conns[i].fd = -1;
+
+    struct sockaddr_in laddr, raddr;
+    if (parse_addr(l_str, &laddr) != 0 || parse_addr(r_str, &raddr) != 0) {
+        fprintf(stderr, "invalid address\n");
+        return 1;
+    }
+
+    int epfd = epoll_create1(0);
+    if (epfd < 0) { perror("epoll_create1"); return 1; }
+
+    udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    if (udp_fd < 0) { perror("udp socket"); return 1; }
+    int ubuf = 4194304;
+    setsockopt(udp_fd, SOL_SOCKET, SO_RCVBUF, &ubuf, sizeof(ubuf));
+    setsockopt(udp_fd, SOL_SOCKET, SO_SNDBUF, &ubuf, sizeof(ubuf));
+
+    struct epoll_event ev;
+    if (is_server) {
+        struct sockaddr_in any_lo;
+        memset(&any_lo, 0, sizeof(any_lo));
+        any_lo.sin_family = AF_INET;
+        any_lo.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(udp_fd, (struct sockaddr *)&any_lo, sizeof(any_lo)) < 0) { perror("bind udp"); return 1; }
+        udp_peer = raddr;
+        has_peer = 1;
+
+        listen_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        if (listen_fd < 0) { perror("tcp socket"); return 1; }
+        int one = 1;
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(listen_fd, (struct sockaddr *)&laddr, sizeof(laddr)) < 0) { perror("bind tcp"); return 1; }
+        if (listen(listen_fd, 32) < 0) { perror("listen"); return 1; }
+        ev.events = EPOLLIN;
+        ev.data.ptr = &listen_tag;
+        epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &ev);
+    } else {
+        if (bind(udp_fd, (struct sockaddr *)&laddr, sizeof(laddr)) < 0) { perror("bind udp"); return 1; }
+        remote_tcp = raddr;
+        if (peer_port > 0) {
+            memset(&udp_peer, 0, sizeof(udp_peer));
+            udp_peer.sin_family = AF_INET;
+            udp_peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            udp_peer.sin_port = htons((uint16_t)peer_port);
+            has_peer = 1;
+        }
+        my_sid = rand_u64();
+        time_t now = time(NULL);
+        for (int i = 0; i < n_streams; i++) start_client_conn(epfd, &conns[i], now);
+    }
+
+    ev.events = EPOLLIN;
+    ev.data.ptr = &udp_tag;
+    epoll_ctl(epfd, EPOLL_CTL_ADD, udp_fd, &ev);
+
+    struct epoll_event events[32];
+    time_t last_tick = 0;
+    for (;;) {
+        int nfds = epoll_wait(epfd, events, 32, 1000);
+        time_t now = time(NULL);
+        for (int i = 0; i < nfds; i++) {
+            void *p = events[i].data.ptr;
+            uint32_t e = events[i].events;
+            if (p == &listen_tag) {
+                accept_clients(epfd, now);
+            } else if (p == &udp_tag) {
+                handle_udp(epfd, now);
+            } else {
+                conn_t *c = (conn_t *)p;
+                if (c->fd < 0) continue;
+                if (c->state == ST_CONNECTING) {
+                    int err = 0;
+                    socklen_t elen = sizeof(err);
+                    if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0 || err != 0) {
+                        close_conn(epfd, c, now);
+                    } else {
+                        send_handshake(epfd, c, now);
+                    }
+                    continue;
+                }
+                if (e & EPOLLIN) read_conn(epfd, c, now);
+                if (c->fd >= 0 && (e & EPOLLOUT)) flush_conn(epfd, c, now);
+                if (c->fd >= 0 && (e & (EPOLLERR | EPOLLHUP | EPOLLRDHUP))) close_conn(epfd, c, now);
+            }
+        }
+        if (now != last_tick) {
+            last_tick = now;
+            int limit = is_server ? MAX_CONNS : n_streams;
+            for (int i = 0; i < limit; i++) {
+                conn_t *c = &conns[i];
+                if (!is_server && c->state == ST_FREE) {
+                    if (now - c->last_try >= 2) start_client_conn(epfd, c, now);
+                } else if (c->state == ST_CONNECTING && now - c->start_ts >= 8) {
+                    close_conn(epfd, c, now);
+                } else if (c->state == ST_AUTH && now - c->start_ts >= 5) {
+                    close_conn(epfd, c, now);
+                } else if (c->state == ST_READY) {
+                    if (now - c->last_rx >= 28) {
+                        close_conn(epfd, c, now);
+                    } else if (now - c->last_tx >= 8 && c->wtail == c->whead) {
+                        queue_frame(epfd, c, NULL, 0, now);
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+CEOF
+  gcc -O3 -Wall "${tmp}/awg-tcp.c" -o "${tmp}/awg-tcp" || { rm -rf "$tmp"; die "Failed to compile awg-tcp."; }
+  install -m 755 "${tmp}/awg-tcp" "$TCP_BIN"
+  echo "v1" > "$TCP_VER"
+  rm -rf "$tmp"
+  ok "Compiled ${TCP_BIN} successfully."
+}
+
+tcp_write_unit() {
+  cat > "$TCP_RUN" <<'TRUN_EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+IFACE="${1:?usage: awg-tcp-run.sh IFACE}"
+META="/etc/amnezia/amneziawg/${IFACE}.meta"
+[[ -r "$META" ]] || exit 1
+meta_get() { sed -n "s/^$1=//p" "$META" 2>/dev/null | head -n1; }
+ROLE=$(meta_get ROLE)
+IDX=$(meta_get IDX); IDX=${IDX:-0}
+PORT=$(meta_get PORT)
+PSK=$(meta_get PSK)
+MODE=$(meta_get TRANSPORT)
+FOREIGN_IP=$(meta_get FOREIGN_IP)
+STREAMS=$(meta_get TCP_STREAMS); STREAMS=${STREAMS:-1}
+[[ "$MODE" == "tcp" ]] || exit 0
+[[ -n "$PORT" && -n "$PSK" ]] || exit 1
+
+LOCAL_PORT=$((15000 + IDX))
+IRAN_PORT=$((16000 + IDX))
+KEY=$(printf 'netplas-tcp:%s' "$PSK" | sha256sum | cut -c1-32)
+
+if [[ "$ROLE" == "foreign" ]]; then
+  iptables -C INPUT -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null \
+    || iptables -I INPUT 1 -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null || true
+  exec /usr/local/bin/awg-tcp -s -l "0.0.0.0:${PORT}" -r "127.0.0.1:${LOCAL_PORT}" -k "$KEY"
+elif [[ "$ROLE" == "iran" ]]; then
+  [[ -n "$FOREIGN_IP" ]] || exit 1
+  exec /usr/local/bin/awg-tcp -c -l "127.0.0.1:${LOCAL_PORT}" -r "${FOREIGN_IP}:${PORT}" -k "$KEY" -n "$STREAMS" -p "$IRAN_PORT"
+fi
+TRUN_EOF
+  chmod 755 "$TCP_RUN"
+
+  cat > "$TCP_UNIT" <<EOF
+[Unit]
+Description=AmneziaWG Real TCP transport (%i)
+After=network-online.target awg-quick@%i.service
+Wants=network-online.target
+
+[Service]
+ExecStart=${TCP_RUN} %i
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+}
+
+ufw_tcp_manage() { # add|del PORTS_CSV
+  local act=$1 list=$2 p
+  command -v ufw >/dev/null 2>&1 || return 0
+  ufw status 2>/dev/null | grep -q '^Status: active' || return 0
+  for p in ${list//,/ }; do
+    if [[ "$act" == "add" ]]; then
+      ufw allow "${p}/tcp" >/dev/null 2>&1 || true
+    else
+      ufw delete allow "${p}/tcp" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+tcp_enable_one() { # IFACE [STREAMS]
+  local iface=$1 streams=${2:-1} role idx port ports fip local_p iran_p cur_mtu new_mtu extra=""
+  set_iface "$iface"
+  [[ -f "$CFG" && -f "$META" ]] || { warn "Skipping ${iface}: missing conf/meta."; return 1; }
+  idx=$(meta_get IDX); set_subnet "${idx:-0}"
+  role=$(meta_get ROLE)
+  port=$(meta_get PORT)
+  ports=$(meta_get PORTS); ports=${ports:-$port}
+  local_p=$((15000 + IDX))
+  iran_p=$((16000 + IDX))
+
+  tcp_build_bin
+  tcp_write_unit
+
+  exec 9>"$LOCK"
+  flock -w 60 9 || { warn "${iface}: rotation lock busy."; return 1; }
+
+  cur_mtu=$(meta_get MTU)
+  [[ -z "$(meta_get ORIG_MTU)" && -n "$cur_mtu" ]] && meta_set ORIG_MTU "$cur_mtu"
+  new_mtu=$TCP_MTU
+  is_num "${cur_mtu:-}" && (( cur_mtu < TCP_MTU )) && new_mtu=$cur_mtu
+
+  if [[ "$role" == "iran" ]]; then
+    fip=$(meta_get FOREIGN_IP)
+    if [[ -z "$fip" ]]; then
+      fip=$(sed -n 's/^Endpoint = \(.*\):[0-9]*$/\1/p' "$CFG" | head -n1)
+      [[ "$fip" == "127.0.0.1" || -z "$fip" ]] && { exec 9>&-; die "Could not detect FOREIGN_IP for ${iface}."; }
+      meta_set FOREIGN_IP "$fip"
+    fi
+    sed -i -E "s/^ListenPort *=.*/ListenPort = ${iran_p}/" "$CFG"
+    sed -i -E "s/^Endpoint *=.*/Endpoint = 127.0.0.1:${local_p}/" "$CFG"
+    sed -i -E "s/^MTU *=.*/MTU = ${new_mtu}/" "$CFG"
+    if ! grep -q -- "-s ${fip}/32 -j RETURN" "$CFG"; then
+      awk -v C="$DNAT_CHAIN" -v IP="$fip" '
+        { print }
+        index($0, "iptables -t nat -F " C) > 0 && !done {
+          print "PostUp = iptables -t nat -A " C " -s " IP "/32 -j RETURN"
+          done=1
+        }
+      ' "$CFG" > "${CFG}.new" && mv "${CFG}.new" "$CFG" && chmod 600 "$CFG"
+    fi
+    meta_set TCP_STREAMS "$streams"
+    extra=", streams=${streams}"
+  elif [[ "$role" == "foreign" ]]; then
+    sed -i -E "s/^ListenPort *=.*/ListenPort = ${local_p}/" "$CFG"
+    sed -i -E "s/^MTU *=.*/MTU = ${new_mtu}/" "$CFG"
+    ufw_tcp_manage add "$ports"
+    meta_set UFW_TCP_PORTS "$ports"
+  else
+    exec 9>&-; warn "Unknown role on ${iface}."; return 1
+  fi
+
+  meta_set MTU "$new_mtu"
+  meta_set TRANSPORT tcp
+  exec 9>&-
+
+  PORTS=$(meta_get PORTS)
+  [[ -n "$PORTS" ]] && install_rotation >/dev/null 2>&1
+  [[ "$role" == "iran" ]] && install_watchdog >/dev/null 2>&1
+  if [[ "$role" == "iran" && -f "$LB_CONF" ]]; then
+    write_lb_bin
+    "$LB_BIN" --sync >/dev/null 2>&1 || systemctl restart awg-lb >/dev/null 2>&1 || true
+  fi
+
+  bring_up
+  systemctl enable --now "awg-tcp@${IFACE}" >/dev/null 2>&1 || true
+  systemctl restart "awg-tcp@${IFACE}"
+  ok "${IFACE} (${role}) is now on ${BOLD}REAL TCP${RESET} (port ${port}, MTU=${new_mtu}${extra})."
+  if [[ "$role" == "foreign" ]]; then
+    warn "Ensure your PROVIDER firewall/security group allows TCP on ports: ${ports}"
+  fi
+}
+
+tcp_revert_one() { # IFACE
+  local iface=$1 role idx port fip orig_mtu tcp_ufw
+  set_iface "$iface"
+  [[ -f "$CFG" && -f "$META" ]] || return 0
+  idx=$(meta_get IDX); set_subnet "${idx:-0}"
+  role=$(meta_get ROLE)
+  port=$(meta_get PORT)
+  fip=$(meta_get FOREIGN_IP)
+  orig_mtu=$(meta_get ORIG_MTU); orig_mtu=${orig_mtu:-$DEFAULT_MTU}
+  tcp_ufw=$(meta_get UFW_TCP_PORTS)
+
+  systemctl disable --now "awg-tcp@${IFACE}" >/dev/null 2>&1 || true
+
+  exec 9>"$LOCK"
+  flock -w 60 9 || return 1
+  sed -i -E "s/^ListenPort *=.*/ListenPort = ${port}/" "$CFG"
+  sed -i -E "s/^MTU *=.*/MTU = ${orig_mtu}/" "$CFG"
+  if [[ "$role" == "iran" && -n "$fip" ]]; then
+    sed -i -E "s/^Endpoint *=.*/Endpoint = ${fip}:${port}/" "$CFG"
+  fi
+  sed -i '/^TRANSPORT=/d' "$META"
+  meta_set MTU "$orig_mtu"
+  exec 9>&-
+
+  [[ -n "$tcp_ufw" ]] && ufw_tcp_manage del "$tcp_ufw"
+  bring_up
+  PORTS=$(meta_get PORTS)
+  [[ -n "$PORTS" ]] && systemctl restart "awg-rotate@${IFACE}" >/dev/null 2>&1 || true
+  ok "${IFACE} reverted to normal UDP (port ${port}, MTU=${orig_mtu})."
+}
+
+tcp_cleanup_one() { # IFACE (called by uninstall_tunnel)
+  local iface=$1 tcp_ufw
+  tcp_ufw=$(meta_of "${CFG_DIR}/${iface}.meta" UFW_TCP_PORTS)
+  systemctl disable --now "awg-tcp@${iface}" >/dev/null 2>&1 || true
+  [[ -n "$tcp_ufw" ]] && ufw_tcp_manage del "$tcp_ufw"
+  if ! other_tunnels; then
+    rm -f "$TCP_BIN" "$TCP_VER" "$TCP_RUN" "$TCP_UNIT"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+}
+
+tcp_status() {
+  local x m tr st peer pg
+  printf '\n%s%-8s %-8s %-10s %-8s %-10s %s%s\n' "$BOLD" IFACE ROLE TRANSPORT PORT TCP-SVC PING "$RESET"
+  echo "---------------------------------------------------------------"
+  for x in $(list_ifaces); do
+    m="${CFG_DIR}/${x}.meta"
+    tr=$(meta_of "$m" TRANSPORT); tr=${tr:-udp}
+    st=$(systemctl is-active "awg-tcp@${x}" 2>/dev/null || echo "-")
+    peer=$(meta_of "$m" PEER_ADDR)
+    pg=$(ping -c1 -W2 -I "$x" "$peer" 2>/dev/null | sed -n 's/.*time=\([0-9.]*\) ms.*/\1 ms/p' | head -n1)
+    printf '%-8s %-8s %-10s %-8s %-10s %s\n' \
+      "$x" "$(meta_of "$m" ROLE)" "$tr" "$(meta_of "$m" PORT)" "$st" "${pg:-FAIL}"
+  done
+  echo
+}
+
+tcp_menu() {
+  [[ -d /run/systemd/system ]] || die "Real TCP transport requires systemd."
+  local -a all; local ch x streams=1
+  mapfile -t all < <(list_ifaces)
+  (( ${#all[@]} > 0 )) || die "No tunnel is configured on this server yet."
+
+  tcp_status
+  echo "  [1] Switch ALL tunnels to Real TCP (recommended when UDP is blocked)"
+  echo "  [2] Switch ONE tunnel to Real TCP"
+  echo "  [3] Revert ALL tunnels back to normal UDP"
+  echo "  [4] Revert ONE tunnel back to normal UDP"
+  echo "  [0] Cancel"
+  echo
+  read -rp "Choice [0-4]: " ch
+  case "$ch" in
+    1)
+      if (( HAS_IRAN )); then
+        read -rp "TCP streams per tunnel (1=best stability, 2-4=bypass per-TCP throttle) [1]: " streams
+        streams=${streams:-1}
+        is_num "$streams" && (( streams >= 1 && streams <= 8 )) || die "Invalid stream count (1-8)."
+      fi
+      for x in "${all[@]}"; do ( tcp_enable_one "$x" "$streams" ); done
+      sleep 2; tcp_status ;;
+    2)
+      pick_existing_iface
+      if [[ "$(meta_get ROLE)" == "iran" ]]; then
+        read -rp "TCP streams per tunnel (1=best stability, 2-4=bypass per-TCP throttle) [1]: " streams
+        streams=${streams:-1}
+        is_num "$streams" && (( streams >= 1 && streams <= 8 )) || die "Invalid stream count (1-8)."
+      fi
+      ( tcp_enable_one "$IFACE" "$streams" )
+      sleep 2; tcp_status ;;
+    3)
+      for x in "${all[@]}"; do ( tcp_revert_one "$x" ); done
+      sleep 1; tcp_status ;;
+    4)
+      pick_existing_iface
+      ( tcp_revert_one "$IFACE" )
+      sleep 1; tcp_status ;;
+    *) info "No change." ;;
+  esac
+}
+
 # ============================ MENU ============================
 case "${1:-}" in
   --par-add)    par_cli_add; exit $? ;;
   --par-ensure) par_ensure; exit $? ;;
 esac
+[[ -r "$PAR_CONF" ]] && par_refresh_self
+if [[ -r "$PAR_CONF" ]] && ! grep -q 'awg-night v2' "$NIGHT_BIN" 2>/dev/null; then par_install_night >/dev/null 2>&1; fi
+if [[ -x "$RPS_BIN" ]] && ! grep -q 'rps-v2' "$RPS_BIN" 2>/dev/null; then install_rps >/dev/null 2>&1; fi
+if [[ -x "$ROTATE_BIN" ]] && ! grep -q 'rot-v5' "$ROTATE_BIN" 2>/dev/null; then rot_refresh_all; fi
+detect_roles
+(( N_TUNNELS > 0 )) && ensure_notrack >/dev/null 2>&1
 detect_roles
 banner
 status_bar
 build_menu
 echo
-read -rp "  Select [0-18]: " CHOICE || exit 0
+read -rp "  Select [0-17]: " CHOICE
 echo
-case "$CHOICE" in
-  0) exit 0 ;;
-  17) np_hybrid menu; exit $? ;;
-  18) np_hybrid operator menu; exit $? ;;
-esac
-# Only run the original AWG housekeeping for the original AWG menu.
-[[ -r "$PAR_CONF" ]] && par_refresh_self
-if [[ -r "$PAR_CONF" ]] && ! grep -q 'awg-night v1' "$NIGHT_BIN" 2>/dev/null; then par_install_night >/dev/null 2>&1; fi
-if [[ -x "$RPS_BIN" ]] && ! grep -q 'rps-v2' "$RPS_BIN" 2>/dev/null; then install_rps >/dev/null 2>&1; fi
-if [[ -x "$ROTATE_BIN" ]] && ! grep -q 'rot-v4' "$ROTATE_BIN" 2>/dev/null; then rot_refresh_all; fi
-detect_roles
-(( N_TUNNELS > 0 )) && ensure_notrack >/dev/null 2>&1
 
 case "$CHOICE" in
 2)
@@ -5096,17 +3467,14 @@ case "$CHOICE" in
   read -rp "> " TOKEN
   decode_token "$TOKEN"
 
-  # The foreign side already decided about S3/S4. If it uses them we MUST support them.
   if [[ $S3 -gt 0 || $S4 -gt 0 ]] && [[ $USE_S34 -ne 1 ]]; then
     die "Token uses S3/S4 but the AmneziaWG installed here does not support them (1.x). Upgrade amneziawg, or re-run option 2 on the foreign server using a version without S3/S4."
   fi
 
-  # tunnel number comes from the token (subnet must match the foreign side)
   assign_subnet "$TOKEN_IDX"
   pick_new_iface "awg${TOKEN_IDX}"
   ask_label
 
-  # Rotation: compute today's port ourselves (the token's port may be a day old)
   if [[ -n "$PORTS" ]]; then
     AWG_PORT=$(rot_port 0)
     ok "Port rotation enabled. Today's port: ${AWG_PORT} (emergency shift ${ROT_OFFSET})"
@@ -5125,7 +3493,7 @@ case "$CHOICE" in
   validate_port_list "$KEEP_TCP_PORTS" || die "Invalid KEEP_TCP_PORTS '${KEEP_TCP_PORTS}'. Use ports/ranges like 22,80,443,10000:10100 - max 15 entries (a range counts as 2; the detected SSH port is included)."
   ask_forward_mode
 
-  if (( AUTO )); then rps_ans=""; else read -rp "Enable RPS tuning (spread packet load over all CPU cores)? [Y/n]: " rps_ans; fi
+  if (( AUTO )); then rps_ans=""; else read -rp "Enable RPS tuning (spread UDP packet load over all CPU cores)? [Y/n]: " rps_ans; fi
   [[ "${rps_ans,,}" == "n" ]] || install_rps
 
   PRIV=$(awg genkey); IR_PUB=$(echo "$PRIV" | awg pubkey)
@@ -5177,12 +3545,6 @@ case "$CHOICE" in
   ;;
 
 5)
-  if [[ -e /etc/netplas-operator/config.json ]]; then
-    die "Remove the local operator first (18 > 9), then remove AWG."
-  fi
-  if [[ -e /etc/netplas-hybrid/settings.json ]]; then
-    die "Remove the local TCP standby first (17 > 9), then remove AWG."
-  fi
   mapfile -t ALL_T < <(list_ifaces)
   (( ${#ALL_T[@]} > 0 )) || die "No tunnel is configured on this server yet."
   RM_ALL=y
@@ -5219,6 +3581,10 @@ case "$CHOICE" in
   overview
   ;;
 
+0)
+  exit 0
+  ;;
+
 9)
   edit_forwarding
   ;;
@@ -5250,6 +3616,11 @@ case "$CHOICE" in
 16)
   par_menu
   ;;
+
+17)
+  tcp_menu
+  ;;
+
 *)
   die "Invalid choice."
   ;;
